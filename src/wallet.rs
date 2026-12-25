@@ -6,6 +6,7 @@
 //! - In-memory cleanup: `zeroize` wipes derived keys and secret bytes on drop
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use bip39::{Language, Mnemonic};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
@@ -40,6 +41,8 @@ pub enum WalletError {
     UnsupportedVersion(u16),
     #[error("wallet public key does not match stored address")]
     AddressMismatch,
+    #[error("invalid BIP-39 mnemonic phrase: {0}")]
+    InvalidMnemonic(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,11 +66,37 @@ pub struct Wallet {
 }
 
 impl Wallet {
-    /// Generates a new ML-DSA-65 wallet.
+    /// Generates a new default `ML-DSA-65` wallet.
     pub fn generate() -> Result<Self, WalletError> {
         Ok(Self {
             keypair: PqcKeypair::generate()?,
         })
+    }
+
+    /// Generates a new wallet for the specified post-quantum algorithm (`0x01` or `0x02`).
+    pub fn generate_with_algo(algo_id: u8) -> Result<Self, WalletError> {
+        Ok(Self {
+            keypair: PqcKeypair::generate_with_algo(algo_id)?,
+        })
+    }
+
+    /// Generates a new wallet deterministically backed by a **24-word BIP-39 mnemonic**.
+    pub fn generate_with_mnemonic(algo_id: u8) -> Result<(Self, String), WalletError> {
+        let mnemonic = Mnemonic::generate_in(Language::English, 24)
+            .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+        let phrase = mnemonic.to_string();
+        let wallet = Self::restore_from_mnemonic(algo_id, &phrase)?;
+        Ok((wallet, phrase))
+    }
+
+    /// Restores a deterministic post-quantum wallet from a BIP-39 mnemonic phrase.
+    pub fn restore_from_mnemonic(algo_id: u8, phrase: &str) -> Result<Self, WalletError> {
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
+            .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+        let mut seed = mnemonic.to_seed("");
+        let keypair = PqcKeypair::from_seed(algo_id, &seed)?;
+        seed.zeroize();
+        Ok(Self { keypair })
     }
 
     /// Returns the `qcr1...` address.
@@ -176,4 +205,25 @@ fn derive_key(
         .hash_password_into(password.as_bytes(), salt, &mut out)
         .map_err(|_| WalletError::KdfFailed)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
+
+    #[test]
+    fn bip39_24_word_recovery_is_deterministic_for_both_algos() {
+        let (w1, phrase) = Wallet::generate_with_mnemonic(ALGO_ML_DSA_65).expect("gen ml-dsa");
+        assert_eq!(phrase.split_whitespace().count(), 24);
+        let w1_restored = Wallet::restore_from_mnemonic(ALGO_ML_DSA_65, &phrase).expect("restore");
+        assert_eq!(w1.address(), w1_restored.address());
+
+        let (w2, phrase2) =
+            Wallet::generate_with_mnemonic(ALGO_SLH_DSA_SHAKE_128F).expect("gen slh-dsa");
+        assert_eq!(phrase2.split_whitespace().count(), 24);
+        let w2_restored =
+            Wallet::restore_from_mnemonic(ALGO_SLH_DSA_SHAKE_128F, &phrase2).expect("restore slh");
+        assert_eq!(w2.address(), w2_restored.address());
+    }
 }

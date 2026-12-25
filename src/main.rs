@@ -5,7 +5,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 use quantacore::chain::Blockchain;
-use quantacore::crypto::{Address, ALGO_ML_DSA_65, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN};
+use quantacore::crypto::{
+    algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F, ML_DSA_65_PK_LEN,
+    ML_DSA_65_SIG_LEN, SLH_DSA_PK_LEN, SLH_DSA_SIG_LEN,
+};
 use quantacore::explorer::run_explorer;
 use quantacore::miner::mine_block;
 use quantacore::p2p::{
@@ -118,9 +121,26 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAlgo {
+    #[value(name = "ml-dsa-65")]
+    MlDsa65,
+    #[value(name = "slh-dsa")]
+    SlhDsa,
+}
+
+impl CliAlgo {
+    fn algo_id(self) -> u8 {
+        match self {
+            CliAlgo::MlDsa65 => ALGO_ML_DSA_65,
+            CliAlgo::SlhDsa => ALGO_SLH_DSA_SHAKE_128F,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum WalletAction {
-    /// Generate a new encrypted ML-DSA-65 wallet.
+    /// Generate a new encrypted post-quantum wallet (`ML-DSA-65` or `SLH-DSA`).
     New {
         /// Output wallet JSON path.
         #[arg(long, default_value = "./wallet.json")]
@@ -128,6 +148,27 @@ enum WalletAction {
         /// Optional password (if omitted, you will be prompted securely).
         #[arg(long)]
         password: Option<String>,
+        /// Signature algorithm (`ml-dsa-65` default, `slh-dsa` hash-based backup).
+        #[arg(long, value_enum, default_value_t = CliAlgo::MlDsa65)]
+        algo: CliAlgo,
+        /// Generate a 24-word BIP-39 recovery seed phrase.
+        #[arg(long, default_value_t = false)]
+        mnemonic: bool,
+    },
+    /// Restore an encrypted post-quantum wallet from a 24-word BIP-39 seed phrase.
+    Restore {
+        /// Output wallet JSON path.
+        #[arg(long, default_value = "./wallet.json")]
+        out: PathBuf,
+        /// 24-word BIP-39 recovery phrase.
+        #[arg(long)]
+        mnemonic: String,
+        /// Optional password (if omitted, you will be prompted securely).
+        #[arg(long)]
+        password: Option<String>,
+        /// Signature algorithm used when creating the wallet.
+        #[arg(long, value_enum, default_value_t = CliAlgo::MlDsa65)]
+        algo: CliAlgo,
     },
     /// Show the public `qcr1...` address of a wallet (no password required).
     Address {
@@ -234,8 +275,12 @@ fn main() -> Result<()> {
             println!("Halving Interval   : {HALVING_INTERVAL} blocks (~3.8 years)");
             println!("Difficulty Retarget: every {RETARGET_INTERVAL} blocks (clamped 0.25x..4x)");
             println!(
-                "Signatures         : ML-DSA-65 (FIPS 204, algo_id=0x{ALGO_ML_DSA_65:02x}, pk={ML_DSA_65_PK_LEN}B, sig={ML_DSA_65_SIG_LEN}B)"
+                "Signatures         : ML-DSA-65 (FIPS 204, 0x{ALGO_ML_DSA_65:02x}, pk={ML_DSA_65_PK_LEN}B, sig={ML_DSA_65_SIG_LEN}B)"
             );
+            println!(
+                "Backup Signatures  : SLH-DSA-SHAKE-128f (FIPS 205, 0x{ALGO_SLH_DSA_SHAKE_128F:02x}, pk={SLH_DSA_PK_LEN}B, sig={SLH_DSA_SIG_LEN}B)"
+            );
+            println!("Seed Recovery      : BIP-39 24-word mnemonic phrase");
             println!("Hashing / Merkle   : BLAKE3 (256-bit, domain-separated)");
             println!("Addresses          : Bech32m qcr1... (versioned & crypto-agile)");
             println!("Wallet Encryption  : Argon2id (64 MiB, t=3) + ChaCha20-Poly1305");
@@ -244,7 +289,12 @@ fn main() -> Result<()> {
         }
 
         Commands::Wallet { action } => match action {
-            WalletAction::New { out, password } => {
+            WalletAction::New {
+                out,
+                password,
+                algo,
+                mnemonic,
+            } => {
                 if out.exists() {
                     bail!("wallet file '{}' already exists; refusing to overwrite", out.display());
                 }
@@ -252,10 +302,51 @@ fn main() -> Result<()> {
                     Some(p) => p,
                     None => prompt_password("Set wallet password: ")?,
                 };
-                let wallet = Wallet::generate()?;
+                let algo_id = algo.algo_id();
+                if mnemonic {
+                    let (wallet, phrase) = Wallet::generate_with_mnemonic(algo_id)?;
+                    wallet.save_encrypted(&out, &pw)?;
+                    println!(
+                        "Created encrypted {} wallet: {}",
+                        algo_name(algo_id),
+                        out.display()
+                    );
+                    println!("Address : {}", wallet.address());
+                    println!("24-Word Recovery Phrase (WRITE DOWN OFFLINE & KEEP SECRET):");
+                    println!("  {phrase}");
+                } else {
+                    let wallet = Wallet::generate_with_algo(algo_id)?;
+                    wallet.save_encrypted(&out, &pw)?;
+                    println!(
+                        "Created encrypted {} wallet: {}",
+                        algo_name(algo_id),
+                        out.display()
+                    );
+                    println!("Address : {}", wallet.address());
+                }
+            }
+            WalletAction::Restore {
+                out,
+                mnemonic,
+                password,
+                algo,
+            } => {
+                if out.exists() {
+                    bail!("wallet file '{}' already exists; refusing to overwrite", out.display());
+                }
+                let pw = match password {
+                    Some(p) => p,
+                    None => prompt_password("Set wallet password: ")?,
+                };
+                let algo_id = algo.algo_id();
+                let wallet = Wallet::restore_from_mnemonic(algo_id, &mnemonic)?;
                 wallet.save_encrypted(&out, &pw)?;
-                println!("Created encrypted ML-DSA-65 wallet: {}", out.display());
-                println!("Address: {}", wallet.address());
+                println!(
+                    "Restored encrypted {} wallet: {}",
+                    algo_name(algo_id),
+                    out.display()
+                );
+                println!("Address : {}", wallet.address());
             }
             WalletAction::Address { wallet } => {
                 let addr = Wallet::read_address_only(&wallet)?;

@@ -14,8 +14,11 @@ name = "quantacore-gui"
 path = "src/gui.rs"
 
 [dependencies]
-# Post-quantum signatures (NIST FIPS 204 ML-DSA-65, pure Rust)
+# Post-quantum signatures (NIST FIPS 204 ML-DSA-65 + FIPS 205 SLH-DSA backup, pure Rust)
 fips204 = "0.4"
+fips205 = "0.4"
+# BIP-39 24-word mnemonic seed phrase recovery
+bip39 = { version = "2.1", features = ["rand"] }
 # Post-quantum key encapsulation (NIST FIPS 203 ML-KEM-768, pure Rust)
 fips203 = "0.4"
 # Classical ECDH for hybrid P2P key exchange (X25519 + ML-KEM-768)

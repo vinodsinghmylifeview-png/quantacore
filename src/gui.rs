@@ -1,0 +1,790 @@
+//! QuantaCore (`QCR`) Desktop GUI — Polished Windows Wallet, CPU Miner, Node & Block Explorer.
+
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use quantacore::chain::Blockchain;
+use quantacore::crypto::Address;
+use quantacore::miner::mine_block_cancellable;
+use quantacore::p2p::{broadcast_block, broadcast_tx, run_node, sync_from_peer};
+use quantacore::params::{
+    format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_P2P_PORT, MAX_SUPPLY,
+};
+use quantacore::wallet::Wallet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    WalletAndMine,
+    Send,
+    Explorer,
+    Logs,
+}
+
+#[derive(Debug, Clone)]
+struct BlockRow {
+    height: u64,
+    tx_count: usize,
+    bits: u32,
+    nonce: u64,
+    hash_short: String,
+    timestamp: u64,
+}
+
+enum MinerEvent {
+    BlockMined {
+        height: u64,
+        bits: u32,
+        nonce: u64,
+        timestamp: u64,
+        hash_short: String,
+        hashrate_hps: f64,
+        total_issued: u64,
+        total_work: String,
+        txs: usize,
+    },
+    Log(String),
+    Stopped,
+}
+
+struct QuantaCoreApp {
+    active_tab: Tab,
+
+    // Paths & auth
+    wallet_path: String,
+    data_dir: String,
+    password: String,
+    peer_addr: String,
+    node_bind: String,
+    node_running: bool,
+
+    // Wallet snapshot
+    address: String,
+    network_label: String,
+    chain_height: u64,
+    total_issued: u64,
+    total_work: String,
+    mempool_len: usize,
+    spendable: u64,
+    immature: u64,
+    utxo_count: usize,
+
+    // Explorer snapshot
+    recent_blocks: Vec<BlockRow>,
+
+    // Send form
+    send_to: String,
+    send_amount: String,
+    send_fee: String,
+
+    // Miner state
+    max_threads: usize,
+    threads: usize,
+    mining: bool,
+    stop_flag: Arc<AtomicBool>,
+    miner_rx: Option<Receiver<MinerEvent>>,
+    blocks_mined_session: u64,
+    last_hashrate: f64,
+
+    // Log console
+    logs: Vec<String>,
+}
+
+impl Default for QuantaCoreApp {
+    fn default() -> Self {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let default_threads = (max_threads / 2).max(1);
+        let mut app = Self {
+            active_tab: Tab::WalletAndMine,
+            wallet_path: "./wallet.json".to_string(),
+            data_dir: "./data".to_string(),
+            password: String::new(),
+            peer_addr: String::new(),
+            node_bind: format!("127.0.0.1:{DEFAULT_P2P_PORT}"),
+            node_running: false,
+            address: String::new(),
+            network_label: "not loaded".to_string(),
+            chain_height: 0,
+            total_issued: 0,
+            total_work: "0".to_string(),
+            mempool_len: 0,
+            spendable: 0,
+            immature: 0,
+            utxo_count: 0,
+            recent_blocks: Vec::new(),
+            send_to: String::new(),
+            send_amount: "10".to_string(),
+            send_fee: "0.01".to_string(),
+            max_threads,
+            threads: default_threads,
+            mining: false,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            miner_rx: None,
+            blocks_mined_session: 0,
+            last_hashrate: 0.0,
+            logs: vec![format!(
+                "Welcome to {COIN_NAME} ({COIN_TICKER}) — ML-DSA-65 | X25519 + ML-KEM-768 | Argon2id PoW | redb"
+            )],
+        };
+        app.refresh_status();
+        app
+    }
+}
+
+impl QuantaCoreApp {
+    fn log(&mut self, msg: impl Into<String>) {
+        self.logs.push(msg.into());
+        if self.logs.len() > 250 {
+            self.logs.remove(0);
+        }
+    }
+
+    fn refresh_status(&mut self) {
+        let wallet_p = PathBuf::from(&self.wallet_path);
+        let data_p = PathBuf::from(&self.data_dir);
+
+        if wallet_p.exists() {
+            if let Ok(addr) = Wallet::read_address_only(&wallet_p) {
+                self.address = addr.encode();
+            }
+        }
+
+        if let Ok(chain) = Blockchain::load(&data_p, None) {
+            self.network_label = chain.network.name().to_string();
+            self.chain_height = chain.height();
+            self.total_issued = chain.total_issued;
+            self.total_work = chain.total_work().to_string();
+            self.mempool_len = chain.mempool.len();
+
+            if let Ok(addr) = Address::decode(&self.address) {
+                let bal = chain.balance_of(&addr);
+                self.spendable = bal.spendable;
+                self.immature = bal.immature;
+                self.utxo_count = bal.utxo_count;
+            }
+
+            self.recent_blocks = chain
+                .blocks
+                .iter()
+                .rev()
+                .take(50)
+                .map(|b| BlockRow {
+                    height: b.header.height,
+                    tx_count: b.transactions.len(),
+                    bits: b.header.bits,
+                    nonce: b.header.nonce,
+                    hash_short: hex::encode(b.hash())[..16].to_string(),
+                    timestamp: b.header.timestamp,
+                })
+                .collect();
+        }
+    }
+
+    fn create_wallet(&mut self) {
+        if self.password.is_empty() {
+            self.log("Error: enter a password first to encrypt your ML-DSA-65 wallet.");
+            return;
+        }
+        let path = PathBuf::from(&self.wallet_path);
+        if path.exists() {
+            self.log(format!(
+                "Error: '{}' already exists. Choose a different path.",
+                path.display()
+            ));
+            return;
+        }
+        match Wallet::generate().and_then(|w| {
+            let addr = w.address().encode();
+            w.save_encrypted(&path, &self.password)?;
+            Ok(addr)
+        }) {
+            Ok(addr) => {
+                self.address = addr.clone();
+                self.log(format!("Created encrypted ML-DSA-65 wallet: {addr}"));
+                self.refresh_status();
+            }
+            Err(e) => self.log(format!("Failed to create wallet: {e}")),
+        }
+    }
+
+    fn init_chain(&mut self, network: Network) {
+        let data_p = PathBuf::from(&self.data_dir);
+        match Blockchain::init(&data_p, network) {
+            Ok(_) => {
+                self.log(format!(
+                    "Initialized {COIN_NAME} ({network}) binary DB (chain.redb) at {}",
+                    data_p.display()
+                ));
+                self.refresh_status();
+            }
+            Err(e) => self.log(format!("Chain init error: {e}")),
+        }
+    }
+
+    fn verify_chain(&mut self) {
+        let data_p = PathBuf::from(&self.data_dir);
+        match Blockchain::load(&data_p, None).and_then(|c| {
+            c.verify_full_chain()?;
+            Ok((c.blocks.len(), c.height(), c.network))
+        }) {
+            Ok((n, h, net)) => self.log(format!(
+                "OK: Verified {n} blocks (height 0..={h}) on {net} — PoW, Merkle, ML-DSA-65 & 10B cap valid."
+            )),
+            Err(e) => self.log(format!("Chain verify failed: {e}")),
+        }
+    }
+
+    fn sync_peer(&mut self) {
+        let peer = self.peer_addr.trim().to_string();
+        if peer.is_empty() {
+            self.log("Error: enter a peer address (e.g. 127.0.0.1:9333) to sync.");
+            return;
+        }
+        let data_p = PathBuf::from(&self.data_dir);
+        match Blockchain::load(&data_p, None) {
+            Ok(mut chain) => match sync_from_peer(&mut chain, &peer) {
+                Ok((n, true)) => {
+                    self.log(format!(
+                        "Reorganized onto heavier chain from {peer} ({n} blocks, height={}).",
+                        chain.height()
+                    ));
+                    self.refresh_status();
+                }
+                Ok((n, false)) => {
+                    self.log(format!("Synced {n} block(s) from {peer}."));
+                    self.refresh_status();
+                }
+                Err(e) => self.log(format!("Sync failed: {e}")),
+            },
+            Err(e) => self.log(format!("Load chain error: {e}")),
+        }
+    }
+
+    fn start_local_node(&mut self) {
+        if self.node_running {
+            return;
+        }
+        let data_p = PathBuf::from(&self.data_dir);
+        let chain = match Blockchain::load(&data_p, None) {
+            Ok(c) => c,
+            Err(_) => {
+                self.log("Initialize a chain first (click 'Init Devnet') before starting a node.");
+                return;
+            }
+        };
+        let bind = self.node_bind.trim().to_string();
+        let peer = self.peer_addr.trim().to_string();
+        let seeds = if peer.is_empty() {
+            Vec::new()
+        } else {
+            vec![peer]
+        };
+        self.node_running = true;
+        self.log(format!(
+            "Starting encrypted X25519 + ML-KEM-768 P2P node on {bind}..."
+        ));
+        std::thread::spawn(move || {
+            let _ = run_node(chain, &bind, &seeds);
+        });
+    }
+
+    fn send_tx(&mut self) {
+        if self.password.is_empty() {
+            self.log("Error: enter your wallet password to sign transactions.");
+            return;
+        }
+        let to_addr = match Address::decode(self.send_to.trim()) {
+            Ok(a) => a,
+            Err(e) => {
+                self.log(format!("Invalid recipient address: {e}"));
+                return;
+            }
+        };
+        let amount = match parse_qcr(&self.send_amount) {
+            Ok(a) => a,
+            Err(e) => {
+                self.log(format!("Invalid amount: {e}"));
+                return;
+            }
+        };
+        let fee = match parse_qcr(&self.send_fee) {
+            Ok(f) => f,
+            Err(e) => {
+                self.log(format!("Invalid fee: {e}"));
+                return;
+            }
+        };
+        let wallet = match Wallet::load_encrypted(&PathBuf::from(&self.wallet_path), &self.password)
+        {
+            Ok(w) => w,
+            Err(e) => {
+                self.log(format!("Unlock wallet failed: {e}"));
+                return;
+            }
+        };
+        let mut chain = match Blockchain::load(&PathBuf::from(&self.data_dir), None) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(format!("Load chain error: {e}"));
+                return;
+            }
+        };
+        match chain.create_and_submit_tx(&wallet, to_addr, amount, fee) {
+            Ok(txid) => {
+                let id_short = &hex::encode(txid)[..16];
+                self.log(format!(
+                    "Signed ML-DSA-65 tx {id_short}... ({} QCR, fee {} QCR)",
+                    format_qcr(amount),
+                    format_qcr(fee)
+                ));
+                let peer = self.peer_addr.trim().to_string();
+                if !peer.is_empty() {
+                    if let Some(tx) = chain.mempool.iter().find(|t| t.txid() == txid) {
+                        for (p, outcome) in broadcast_tx(&[peer], chain.network, tx) {
+                            match outcome {
+                                Ok(()) => self.log(format!("Broadcast tx to {p}: OK")),
+                                Err(e) => self.log(format!("Broadcast tx to {p} failed: {e}")),
+                            }
+                        }
+                    }
+                }
+                self.refresh_status();
+            }
+            Err(e) => self.log(format!("Send failed: {e}")),
+        }
+    }
+
+    fn start_mining(&mut self) {
+        if self.mining {
+            return;
+        }
+        let wallet_p = PathBuf::from(&self.wallet_path);
+        if !wallet_p.exists() {
+            self.log("Step 1: Enter a password and click 'Create Wallet' first.");
+            return;
+        }
+        let miner_addr = match Wallet::read_address_only(&wallet_p) {
+            Ok(a) => a,
+            Err(e) => {
+                self.log(format!("Wallet error: {e}"));
+                return;
+            }
+        };
+        let data_p = PathBuf::from(&self.data_dir);
+        let mut chain = match Blockchain::load(&data_p, None) {
+            Ok(c) => c,
+            Err(_) => {
+                self.log("Step 2: Click 'Init Devnet' first to initialize chain.redb.");
+                return;
+            }
+        };
+
+        let threads = self.threads.max(1);
+        let peer = self.peer_addr.trim().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Arc::clone(&stop);
+        let (tx, rx): (Sender<MinerEvent>, Receiver<MinerEvent>) = channel();
+        self.miner_rx = Some(rx);
+        self.mining = true;
+        self.log(format!(
+            "Started Argon2id CPU miner on {} ({threads} thread(s))...",
+            chain.network
+        ));
+
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let template = chain.create_block_template(miner_addr);
+                let height = template.header.height;
+                let tx_count = template.transactions.len();
+
+                match mine_block_cancellable(template, chain.network, threads, &stop) {
+                    Some(res) => {
+                        let hash_short = hex::encode(res.block.hash())[..16].to_string();
+                        let bits = res.block.header.bits;
+                        let nonce = res.block.header.nonce;
+                        let timestamp = res.block.header.timestamp;
+                        let block_clone = res.block.clone();
+                        match chain.add_block(res.block) {
+                            Ok(()) => {
+                                let _ = tx.send(MinerEvent::BlockMined {
+                                    height,
+                                    bits,
+                                    nonce,
+                                    timestamp,
+                                    hash_short,
+                                    hashrate_hps: res.hashrate_hps,
+                                    total_issued: chain.total_issued,
+                                    total_work: chain.total_work().to_string(),
+                                    txs: tx_count,
+                                });
+                                if !peer.is_empty() {
+                                    for (p, outcome) in
+                                        broadcast_block(&[peer.clone()], chain.network, &block_clone)
+                                    {
+                                        if let Err(e) = outcome {
+                                            let _ = tx.send(MinerEvent::Log(format!(
+                                                "Broadcast #{height} to {p} failed: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(MinerEvent::Log(format!("Block rejected: {e}")));
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            let _ = tx.send(MinerEvent::Stopped);
+        });
+    }
+
+    fn stop_mining(&mut self) {
+        if self.mining {
+            self.stop_flag.store(true, Ordering::Relaxed);
+            self.log("Stopping miner...");
+        }
+    }
+
+    fn poll_miner_events(&mut self) {
+        let mut stopped = false;
+        let mut events = Vec::new();
+        if let Some(rx) = &self.miner_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                MinerEvent::BlockMined {
+                    height,
+                    bits,
+                    nonce,
+                    timestamp,
+                    hash_short,
+                    hashrate_hps,
+                    total_issued,
+                    total_work,
+                    txs,
+                } => {
+                    self.blocks_mined_session += 1;
+                    self.last_hashrate = hashrate_hps;
+                    self.chain_height = height;
+                    self.total_issued = total_issued;
+                    self.total_work = total_work;
+                    self.recent_blocks.insert(
+                        0,
+                        BlockRow {
+                            height,
+                            tx_count: txs,
+                            bits,
+                            nonce,
+                            hash_short: hash_short.clone(),
+                            timestamp,
+                        },
+                    );
+                    if self.recent_blocks.len() > 50 {
+                        self.recent_blocks.pop();
+                    }
+                    self.log(format!(
+                        "Mined #{height} | txs={txs} | {hashrate_hps:.1} H/s | hash={hash_short}"
+                    ));
+                }
+                MinerEvent::Log(msg) => self.log(msg),
+                MinerEvent::Stopped => {
+                    stopped = true;
+                    self.refresh_status();
+                }
+            }
+        }
+        if stopped {
+            self.mining = false;
+            self.miner_rx = None;
+            self.log("Miner stopped.");
+        }
+    }
+}
+
+impl eframe::App for QuantaCoreApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_miner_events();
+        if self.mining {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        egui::TopBottomPanel::top("header_bar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading(
+                    egui::RichText::new(format!("{COIN_NAME} ({COIN_TICKER})"))
+                        .color(egui::Color32::from_rgb(90, 210, 255))
+                        .strong(),
+                );
+                ui.separator();
+                ui.label(format!(
+                    "Net: {}  |  Height: {}  |  Work: {}  |  Mempool: {}",
+                    self.network_label, self.chain_height, self.total_work, self.mempool_len
+                ));
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "Issued: {} / {} {COIN_TICKER}   •   ML-DSA-65 (FIPS 204)   •   X25519 + ML-KEM-768   •   redb",
+                    format_qcr(self.total_issued),
+                    format_qcr(MAX_SUPPLY)
+                ))
+                .small()
+                .weak(),
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.active_tab, Tab::WalletAndMine, "Wallet & Mine");
+                ui.selectable_value(&mut self.active_tab, Tab::Send, "Send QCR");
+                ui.selectable_value(&mut self.active_tab, Tab::Explorer, "Block Explorer");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    Tab::Logs,
+                    format!("Activity Log ({})", self.logs.len()),
+                );
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
+            Tab::WalletAndMine => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("Wallet & Chain Setup");
+                    egui::Grid::new("setup_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Wallet File:");
+                            ui.text_edit_singleline(&mut self.wallet_path);
+                            ui.end_row();
+                            ui.label("Data Directory:");
+                            ui.text_edit_singleline(&mut self.data_dir);
+                            ui.end_row();
+                            ui.label("Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.password)
+                                    .password(true)
+                                    .hint_text("Required to create/unlock wallet"),
+                            );
+                            ui.end_row();
+                            ui.label("Peer (optional):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.peer_addr)
+                                    .hint_text("e.g. 127.0.0.1:9333"),
+                            );
+                            ui.end_row();
+                            ui.label("Local Node Bind:");
+                            ui.text_edit_singleline(&mut self.node_bind);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Create Wallet").clicked() {
+                            self.create_wallet();
+                        }
+                        if ui.button("Refresh").clicked() {
+                            self.refresh_status();
+                        }
+                        if ui.button("Init Devnet").clicked() {
+                            self.init_chain(Network::Devnet);
+                        }
+                        if ui.button("Init Mainnet").clicked() {
+                            self.init_chain(Network::Mainnet);
+                        }
+                        if ui.button("Verify Chain").clicked() {
+                            self.verify_chain();
+                        }
+                        if ui.button("Sync Peer").clicked() {
+                            self.sync_peer();
+                        }
+                        if !self.node_running {
+                            if ui.button("Start Local Node").clicked() {
+                                self.start_local_node();
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("● Node Running")
+                                    .color(egui::Color32::from_rgb(80, 220, 120)),
+                            );
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("Balance");
+                    if self.address.is_empty() {
+                        ui.weak("No wallet loaded yet.");
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.monospace(&self.address);
+                            if ui.button("Copy").clicked() {
+                                ui.output_mut(|o| o.copied_text = self.address.clone());
+                                self.log("Copied qcr1 address to clipboard.");
+                            }
+                        });
+                        ui.label(format!(
+                            "Spendable: {} {COIN_TICKER}   |   Immature: {} {COIN_TICKER}   |   UTXOs: {}",
+                            format_qcr(self.spendable),
+                            format_qcr(self.immature),
+                            self.utxo_count
+                        ));
+                    }
+                });
+
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("One-Click CPU Miner (Argon2id PoW)");
+                    ui.horizontal(|ui| {
+                        ui.label("CPU Threads:");
+                        ui.add(egui::Slider::new(&mut self.threads, 1..=self.max_threads));
+                    });
+                    ui.horizontal(|ui| {
+                        if !self.mining {
+                            if ui
+                                .button(
+                                    egui::RichText::new("▶ Start Mining")
+                                        .color(egui::Color32::from_rgb(90, 230, 130))
+                                        .strong(),
+                                )
+                                .clicked()
+                            {
+                                self.start_mining();
+                            }
+                        } else if ui
+                            .button(
+                                egui::RichText::new("⏹ Stop Mining")
+                                    .color(egui::Color32::from_rgb(255, 110, 110))
+                                    .strong(),
+                            )
+                            .clicked()
+                        {
+                            self.stop_mining();
+                        }
+                        ui.label(format!(
+                            "{}  |  Session Blocks: {}  |  Last Hashrate: {:.1} H/s",
+                            if self.mining { "MINING" } else { "IDLE" },
+                            self.blocks_mined_session,
+                            self.last_hashrate
+                        ));
+                    });
+                });
+
+                ui.add_space(8.0);
+                if let Some(last) = self.logs.last() {
+                    ui.monospace(format!("Latest: {last}"));
+                }
+            }
+
+            Tab::Send => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("Send QCR (Signed with FIPS 204 ML-DSA-65)");
+                    ui.add_space(6.0);
+                    egui::Grid::new("send_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("To (qcr1...):");
+                            ui.text_edit_singleline(&mut self.send_to);
+                            ui.end_row();
+                            ui.label("Amount (QCR):");
+                            ui.text_edit_singleline(&mut self.send_amount);
+                            ui.end_row();
+                            ui.label("Fee (QCR):");
+                            ui.text_edit_singleline(&mut self.send_fee);
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    if ui
+                        .button(egui::RichText::new("Sign & Send Transaction").strong())
+                        .clicked()
+                    {
+                        self.send_tx();
+                    }
+                    ui.weak("Tip: Set 'Peer (optional)' in Wallet & Mine to broadcast immediately.");
+                });
+            }
+
+            Tab::Explorer => {
+                ui.horizontal(|ui| {
+                    ui.strong("Recent Blocks (from chain.redb)");
+                    if ui.button("Refresh Explorer").clicked() {
+                        self.refresh_status();
+                    }
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("explorer_grid")
+                        .striped(true)
+                        .spacing([16.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.strong("Height");
+                            ui.strong("Txs");
+                            ui.strong("Bits");
+                            ui.strong("Nonce");
+                            ui.strong("Timestamp");
+                            ui.strong("Hash");
+                            ui.end_row();
+
+                            for row in &self.recent_blocks {
+                                ui.monospace(row.height.to_string());
+                                ui.monospace(row.tx_count.to_string());
+                                ui.monospace(format!("0x{:08x}", row.bits));
+                                ui.monospace(row.nonce.to_string());
+                                ui.monospace(row.timestamp.to_string());
+                                ui.monospace(&row.hash_short);
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+
+            Tab::Logs => {
+                ui.horizontal(|ui| {
+                    ui.strong("Activity Log");
+                    if ui.button("Clear").clicked() {
+                        self.logs.clear();
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.monospace(line);
+                        }
+                    });
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([800.0, 600.0])
+            .with_min_inner_size([660.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "QuantaCore (QCR) — Quantum-Safe Wallet & CPU Miner",
+        options,
+        Box::new(|cc| {
+            cc.egui_ctx.options_mut(|o| {
+                o.theme_preference = egui::ThemePreference::Dark;
+            });
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(QuantaCoreApp::default()))
+        }),
+    )
+}

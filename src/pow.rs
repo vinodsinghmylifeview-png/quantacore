@@ -1,0 +1,206 @@
+//! Memory-hard CPU-friendly Proof-of-Work (`Argon2id`) for QuantaCore (`QCR`).
+//!
+//! Designed so standard Windows laptops and desktops can mine fairly without
+//! specialized ASICs.
+
+use argon2::{Algorithm, Argon2, Params, Version};
+
+use crate::crypto::{domain_hash, Hash32};
+use crate::params::{Network, RETARGET_INTERVAL};
+
+/// Computes the deterministic Argon2id PoW hash for a serialized block header.
+pub fn pow_hash(header_bytes: &[u8], network: Network) -> Hash32 {
+    // Pre-hash header with BLAKE3 so Argon2id always receives a fixed 32-byte input.
+    let prehash = domain_hash("QCR-POW-PRE-v1", &[&[network.id_byte()], header_bytes]);
+    let mut salt = [0u8; 20];
+    salt[..19].copy_from_slice(b"QuantaCore-QCR-PoW!");
+    salt[19] = network.id_byte();
+
+    let params = Params::new(
+        network.pow_memory_kib(),
+        network.pow_time_cost(),
+        network.pow_lanes(),
+        Some(32),
+    )
+    .expect("valid static Argon2id PoW params");
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(&prehash, &salt, &mut out)
+        .expect("Argon2id PoW hashing cannot fail with valid params");
+    out
+}
+
+/// Converts compact difficulty `bits` (`(exp << 24) | mantissa`) to a 32-byte
+/// big-endian target integer.
+pub fn bits_to_target(bits: u32) -> [u8; 32] {
+    let exponent = (bits >> 24) as usize;
+    let mantissa = bits & 0x00ff_ffff;
+    let mut target = [0u8; 32];
+
+    if exponent == 0 || mantissa == 0 {
+        return target;
+    }
+
+    let bytes = [
+        ((mantissa >> 16) & 0xff) as u8,
+        ((mantissa >> 8) & 0xff) as u8,
+        (mantissa & 0xff) as u8,
+    ];
+
+    if exponent <= 3 {
+        let shift = 3 - exponent;
+        for i in 0..exponent {
+            target[32 - exponent + i] = bytes[i + shift];
+        }
+    } else if exponent <= 32 {
+        let start = 32 - exponent;
+        for i in 0..3 {
+            if start + i < 32 {
+                target[start + i] = bytes[i];
+            }
+        }
+    } else {
+        // Overflow: clamp to maximum 256-bit value.
+        target = [0xff; 32];
+    }
+    target
+}
+
+/// Converts a 32-byte big-endian target integer back into compact `bits`.
+pub fn target_to_bits(target: &[u8; 32]) -> u32 {
+    let first_nonzero = match target.iter().position(|&b| b != 0) {
+        Some(idx) => idx,
+        None => return 0,
+    };
+    let exponent = 32 - first_nonzero;
+    let b0 = target[first_nonzero] as u32;
+    let b1 = target.get(first_nonzero + 1).copied().unwrap_or(0) as u32;
+    let b2 = target.get(first_nonzero + 2).copied().unwrap_or(0) as u32;
+    let mantissa = (b0 << 16) | (b1 << 8) | b2;
+    ((exponent as u32) << 24) | mantissa
+}
+
+/// Returns `true` if `hash <= target(bits)` (big-endian unsigned comparison).
+pub fn hash_meets_target(hash: &Hash32, bits: u32) -> bool {
+    let target = bits_to_target(bits);
+    hash <= &target
+}
+
+/// Estimates the expected work (`floor(2^256 / (target + 1))`) for a compact target.
+///
+/// Strictly monotonic with difficulty (smaller target = higher work) and clamped to
+/// `u128::MAX` so chains can be safely compared using `total_work`.
+pub fn block_work(bits: u32) -> u128 {
+    let target = bits_to_target(bits);
+    let first_nonzero = match target.iter().position(|&b| b != 0) {
+        Some(idx) => idx,
+        None => return u128::MAX,
+    };
+    // Approximate target using its top 8 bytes shifted appropriately so 2^256 / target
+    // fits cleanly into u128 for all realistic PoW targets.
+    let remaining_bytes = 32 - first_nonzero;
+    let mut top = 0u128;
+    let take = remaining_bytes.min(8);
+    for i in 0..take {
+        top = (top << 8) | (target[first_nonzero + i] as u128);
+    }
+    if top == 0 {
+        return u128::MAX;
+    }
+    let shift_bytes = remaining_bytes - take;
+    // Scale numerator: 2^(8 * (32 - shift_bytes)) / top.
+    let numerator_bits = (32 - shift_bytes) * 8;
+    if numerator_bits >= 128 {
+        // Divide first at u128 boundary to avoid overflow, then shift left safely.
+        let extra = numerator_bits - 127;
+        let base = (1u128 << 127) / top.saturating_add(1);
+        base.saturating_mul(1u128.checked_shl(extra as u32).unwrap_or(u128::MAX))
+    } else {
+        (1u128 << numerator_bits) / top.saturating_add(1)
+    }
+}
+
+/// Multiplies a 256-bit big-endian integer by `num / den` with clamping to `limit`.
+pub fn retarget_bits(
+    current_bits: u32,
+    actual_timespan_secs: u64,
+    network: Network,
+) -> u32 {
+    let expected = network.target_block_time_secs() * RETARGET_INTERVAL;
+    let min_time = expected / 4;
+    let max_time = expected * 4;
+    let clamped_time = actual_timespan_secs.clamp(min_time, max_time) as u128;
+    let expected = expected as u128;
+
+    let current = bits_to_target(current_bits);
+    let scaled = mul_div_u256(&current, clamped_time, expected);
+    let limit = bits_to_target(network.pow_limit_bits());
+
+    if scaled > limit || scaled == [0u8; 32] {
+        network.pow_limit_bits()
+    } else {
+        target_to_bits(&scaled)
+    }
+}
+
+/// Computes `floor(a * num / den)` on a 256-bit big-endian integer, saturating at `u256::MAX`.
+fn mul_div_u256(a: &[u8; 32], num: u128, den: u128) -> [u8; 32] {
+    // Multiply big-endian bytes by `num` using 64-bit limbs.
+    let mut prod = [0u128; 32];
+    let mut carry = 0u128;
+    for i in (0..32).rev() {
+        let v = (a[i] as u128) * num + carry;
+        prod[i] = v & 0xff;
+        carry = v >> 8;
+    }
+    if carry > 0 {
+        return [0xff; 32];
+    }
+    // Divide by `den` from most-significant byte to least-significant byte.
+    let mut out = [0u8; 32];
+    let mut rem = 0u128;
+    for i in 0..32 {
+        let cur = (rem << 8) | prod[i];
+        out[i] = (cur / den) as u8;
+        rem = cur % den;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bits_target_roundtrip_and_comparison() {
+        for bits in [0x1e_ff_ff_ff, 0x20_0f_ff_ff, 0x1c_ff_ff_00] {
+            let t = bits_to_target(bits);
+            assert_eq!(target_to_bits(&t), bits);
+        }
+        assert!(hash_meets_target(&[0u8; 32], 0x20_0f_ff_ff));
+        assert!(!hash_meets_target(&[0xffu8; 32], 0x20_0f_ff_ff));
+    }
+
+    #[test]
+    fn retarget_adjusts_direction_and_clamps() {
+        let base = 0x1f_80_00_00;
+        // Blocks took half as long -> harder (smaller target).
+        let harder = retarget_bits(base, 300, Network::Devnet);
+        assert!(bits_to_target(harder) < bits_to_target(base));
+        // Blocks took twice as long -> easier (larger target, clamped by limit).
+        let easier = retarget_bits(base, 1200, Network::Devnet);
+        assert!(bits_to_target(easier) > bits_to_target(base));
+    }
+
+    #[test]
+    fn block_work_is_monotonic_with_difficulty() {
+        let easy = 0x20_7f_ff_ff;
+        let medium = 0x20_0f_ff_ff;
+        let hard = 0x1e_ff_ff_ff;
+        assert!(block_work(hard) > block_work(medium));
+        assert!(block_work(medium) > block_work(easy));
+        assert!(block_work(easy) > 0);
+    }
+}

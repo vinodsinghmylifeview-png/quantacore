@@ -1,0 +1,778 @@
+//! QuantaCore (`QCR`) P2P node server, peer discovery, fork choice, and gossip relay.
+//!
+//! Every connection uses the hybrid `X25519 + ML-KEM-768` encrypted channel
+//! from [`crate::p2p_crypto`].
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+use crate::block::Block;
+use crate::chain::{Blockchain, ChainError};
+use crate::crypto::Hash32;
+use crate::p2p_crypto::{SecureChannel, TransportError};
+use crate::params::Network;
+use crate::tx::Transaction;
+
+const MAX_SYNC_BATCH: u32 = 32;
+const MAX_PEERS: usize = 64;
+const MAX_SEEN_CACHE: usize = 2048;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const PEERS_FILE: &str = "peers.json";
+
+/// Peer-abuse defense constants.
+const BAN_THRESHOLD: u32 = 100;
+const BAN_DURATION: Duration = Duration::from_secs(600); // 10 minutes
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_CONNS_PER_WINDOW: usize = 20;
+const PENALTY_BAD_HANDSHAKE: u32 = 50;
+const PENALTY_INVALID_BLOCK: u32 = 25;
+const PENALTY_INVALID_TX: u32 = 15;
+
+#[derive(Debug, Error)]
+pub enum P2pError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("transport error: {0}")]
+    Transport(#[from] TransportError),
+    #[error("chain error: {0}")]
+    Chain(#[from] ChainError),
+    #[error("unexpected response from peer")]
+    UnexpectedResponse,
+    #[error("peer rejected request: {0}")]
+    Rejected(String),
+}
+
+/// Summary status returned by a peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub network: Network,
+    pub height: u64,
+    pub tip_hash: Hash32,
+    /// Decimal string of cumulative `u128` Proof-of-Work (lossless in JSON).
+    pub total_work: String,
+    pub total_issued: u64,
+    pub mempool_len: usize,
+    pub peer_count: usize,
+}
+
+/// Encrypted P2P wire protocol messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireMessage {
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+    Announce { listen_addr: String },
+    GetPeers,
+    Peers { addrs: Vec<String> },
+    GetStatus,
+    Status(PeerStatus),
+    GetBlocks { start_height: u64, max_count: u32 },
+    Blocks { blocks: Vec<Block> },
+    NewBlock { block: Block },
+    NewTx { tx: Transaction },
+    Ack { accepted: bool, reason: String },
+}
+
+/// Bounded FIFO deduplication cache for loop-free gossip relay.
+pub struct SeenCache {
+    set: HashSet<Hash32>,
+    order: VecDeque<Hash32>,
+    cap: usize,
+}
+
+impl SeenCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    /// Inserts `id` and returns `true` if it was **not** already seen.
+    pub fn mark_new(&mut self, id: Hash32) -> bool {
+        if !self.set.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+/// Per-IP misbehavior scoring, temporary banning, and connection rate limiting.
+pub struct PeerDefense {
+    scores: HashMap<IpAddr, u32>,
+    banned_until: HashMap<IpAddr, Instant>,
+    conn_times: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl Default for PeerDefense {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeerDefense {
+    pub fn new() -> Self {
+        Self {
+            scores: HashMap::new(),
+            banned_until: HashMap::new(),
+            conn_times: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` if `ip` is currently banned.
+    pub fn is_banned(&mut self, ip: IpAddr) -> bool {
+        if let Some(&until) = self.banned_until.get(&ip) {
+            if Instant::now() < until {
+                return true;
+            }
+            self.banned_until.remove(&ip);
+            self.scores.remove(&ip);
+        }
+        false
+    }
+
+    /// Records a new incoming connection from `ip` and returns `false` if rate-limited.
+    pub fn check_rate_limit(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let queue = self.conn_times.entry(ip).or_default();
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) > RATE_WINDOW {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= MAX_CONNS_PER_WINDOW {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+
+    /// Adds penalty points to `ip`; returns `true` if this violation triggered a ban.
+    pub fn record_violation(&mut self, ip: IpAddr, points: u32) -> bool {
+        let score = self.scores.entry(ip).or_insert(0);
+        *score = score.saturating_add(points);
+        if *score >= BAN_THRESHOLD {
+            self.banned_until.insert(ip, Instant::now() + BAN_DURATION);
+            return true;
+        }
+        false
+    }
+
+    /// Number of currently active bans.
+    pub fn active_ban_count(&mut self) -> usize {
+        let now = Instant::now();
+        self.banned_until.retain(|_, &mut until| now < until);
+        self.banned_until.len()
+    }
+}
+
+/// Shared node runtime state (blockchain + peer registry + gossip dedup + defense).
+pub struct NodeState {
+    pub chain: Blockchain,
+    pub self_addr: String,
+    pub peers: Vec<String>,
+    pub seen_blocks: SeenCache,
+    pub seen_txs: SeenCache,
+    pub defense: PeerDefense,
+}
+
+impl NodeState {
+    pub fn new(chain: Blockchain, self_addr: String, initial_peers: &[String]) -> Self {
+        let saved = load_peers(&chain.data_dir);
+        let mut state = Self {
+            chain,
+            self_addr,
+            peers: Vec::new(),
+            seen_blocks: SeenCache::new(MAX_SEEN_CACHE),
+            seen_txs: SeenCache::new(MAX_SEEN_CACHE),
+            defense: PeerDefense::new(),
+        };
+        for p in saved.iter().chain(initial_peers.iter()) {
+            state.add_peer_memory_only(p);
+        }
+        state
+    }
+
+    fn add_peer_memory_only(&mut self, addr: &str) -> bool {
+        let trimmed = addr.trim();
+        if trimmed.is_empty()
+            || trimmed == self.self_addr
+            || self.peers.len() >= MAX_PEERS
+            || self.peers.iter().any(|p| p == trimmed)
+        {
+            return false;
+        }
+        self.peers.push(trimmed.to_string());
+        true
+    }
+
+    /// Adds a peer address if valid, non-self, unique, and within `MAX_PEERS`,
+    /// persisting the updated peer table to `peers.json`.
+    pub fn add_peer(&mut self, addr: &str) -> bool {
+        if self.add_peer_memory_only(addr) {
+            let _ = save_peers(&self.chain.data_dir, &self.peers);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Loads persisted peer addresses from `<data_dir>/peers.json`.
+pub fn load_peers(data_dir: &std::path::Path) -> Vec<String> {
+    let path = data_dir.join(PEERS_FILE);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_PEERS)
+        .collect()
+}
+
+/// Atomically persists discovered peer addresses to `<data_dir>/peers.json`.
+pub fn save_peers(data_dir: &std::path::Path, peers: &[String]) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(PEERS_FILE);
+    let tmp = data_dir.join("peers.json.tmp");
+    let json = serde_json::to_string_pretty(peers)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn connect_secure(addr: &str, network: Network) -> Result<SecureChannel, P2pError> {
+    let stream = TcpStream::connect(addr)?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    Ok(SecureChannel::client_handshake(stream, network)?)
+}
+
+/// Queries a peer's current height, tip hash, cumulative work, and peer count.
+pub fn fetch_peer_status(addr: &str, network: Network) -> Result<PeerStatus, P2pError> {
+    let mut ch = connect_secure(addr, network)?;
+    ch.send_msg(&WireMessage::GetStatus)?;
+    match ch.recv_msg::<WireMessage>()? {
+        WireMessage::Status(status) => Ok(status),
+        _ => Err(P2pError::UnexpectedResponse),
+    }
+}
+
+/// Queries a peer's discovered peer address list over `X25519 + ML-KEM-768`.
+pub fn fetch_peer_list(addr: &str, network: Network) -> Result<Vec<String>, P2pError> {
+    let mut ch = connect_secure(addr, network)?;
+    ch.send_msg(&WireMessage::GetPeers)?;
+    match ch.recv_msg::<WireMessage>()? {
+        WireMessage::Peers { addrs } => Ok(addrs),
+        _ => Err(P2pError::UnexpectedResponse),
+    }
+}
+
+/// Downloads blocks from a peer and applies **most-cumulative-work** fork choice.
+///
+/// If the peer is simply ahead on the same chain, appends missing blocks directly.
+/// If the peer is on a different valid fork with strictly greater cumulative work,
+/// performs a full atomic reorganization (`try_reorg`).
+///
+/// Returns `(blocks_synced_or_reorged, did_reorg)`.
+pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool), P2pError> {
+    let mut ch = connect_secure(addr, chain.network)?;
+    ch.send_msg(&WireMessage::GetStatus)?;
+    let peer_status = match ch.recv_msg::<WireMessage>()? {
+        WireMessage::Status(s) => s,
+        _ => return Err(P2pError::UnexpectedResponse),
+    };
+
+    if peer_status.network != chain.network {
+        return Err(P2pError::Rejected(format!(
+            "network mismatch: local={}, peer={}",
+            chain.network, peer_status.network
+        )));
+    }
+
+    let peer_work: u128 = peer_status.total_work.parse().unwrap_or(0);
+    let local_work = chain.total_work();
+    if peer_work <= local_work && peer_status.height <= chain.height() {
+        return Ok((0, false));
+    }
+
+    // Fast path: peer is extending our exact current tip.
+    let mut synced = 0u64;
+    let mut fork_detected = false;
+    while chain.height() < peer_status.height {
+        let start_height = chain.height() + 1;
+        ch.send_msg(&WireMessage::GetBlocks {
+            start_height,
+            max_count: MAX_SYNC_BATCH,
+        })?;
+        let batch = match ch.recv_msg::<WireMessage>()? {
+            WireMessage::Blocks { blocks } => blocks,
+            _ => return Err(P2pError::UnexpectedResponse),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for block in batch {
+            match chain.add_block(block) {
+                Ok(()) => synced += 1,
+                Err(ChainError::BadPrevHash) => {
+                    fork_detected = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if fork_detected {
+            break;
+        }
+    }
+
+    if !fork_detected && (peer_work <= chain.total_work() || peer_status.tip_hash == chain.tip().hash()) {
+        return Ok((synced, false));
+    }
+
+    // Fork path: download full candidate chain and apply most-cumulative-work rule.
+    if peer_work <= chain.total_work() {
+        return Ok((synced, false));
+    }
+    let mut candidate: Vec<Block> = Vec::with_capacity((peer_status.height + 1) as usize);
+    let mut next_h = 0u64;
+    while next_h <= peer_status.height {
+        ch.send_msg(&WireMessage::GetBlocks {
+            start_height: next_h,
+            max_count: MAX_SYNC_BATCH,
+        })?;
+        let batch = match ch.recv_msg::<WireMessage>()? {
+            WireMessage::Blocks { blocks } => blocks,
+            _ => return Err(P2pError::UnexpectedResponse),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        next_h += batch.len() as u64;
+        candidate.extend(batch);
+    }
+
+    let candidate_len = candidate.len() as u64;
+    let reorged = chain.try_reorg(candidate)?;
+    Ok((if reorged { candidate_len } else { synced }, reorged))
+}
+
+/// Broadcasts a newly mined block to a list of peers (best-effort per peer).
+pub fn broadcast_block(
+    peers: &[String],
+    network: Network,
+    block: &Block,
+) -> Vec<(String, Result<(), String>)> {
+    let mut results = Vec::new();
+    for addr in peers {
+        let outcome = (|| -> Result<(), P2pError> {
+            let mut ch = connect_secure(addr, network)?;
+            ch.send_msg(&WireMessage::NewBlock {
+                block: block.clone(),
+            })?;
+            match ch.recv_msg::<WireMessage>()? {
+                WireMessage::Ack { accepted: true, .. } => Ok(()),
+                WireMessage::Ack {
+                    accepted: false,
+                    reason,
+                } => Err(P2pError::Rejected(reason)),
+                _ => Err(P2pError::UnexpectedResponse),
+            }
+        })();
+        results.push((addr.clone(), outcome.map_err(|e| e.to_string())));
+    }
+    results
+}
+
+/// Broadcasts a signed transaction to a list of peers (best-effort per peer).
+pub fn broadcast_tx(
+    peers: &[String],
+    network: Network,
+    tx: &Transaction,
+) -> Vec<(String, Result<(), String>)> {
+    let mut results = Vec::new();
+    for addr in peers {
+        let outcome = (|| -> Result<(), P2pError> {
+            let mut ch = connect_secure(addr, network)?;
+            ch.send_msg(&WireMessage::NewTx { tx: tx.clone() })?;
+            match ch.recv_msg::<WireMessage>()? {
+                WireMessage::Ack { accepted: true, .. } => Ok(()),
+                WireMessage::Ack {
+                    accepted: false,
+                    reason,
+                } => Err(P2pError::Rejected(reason)),
+                _ => Err(P2pError::UnexpectedResponse),
+            }
+        })();
+        results.push((addr.clone(), outcome.map_err(|e| e.to_string())));
+    }
+    results
+}
+
+fn spawn_gossip_block(peers: Vec<String>, network: Network, block: Block) {
+    if peers.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = broadcast_block(&peers, network, &block);
+    });
+}
+
+fn spawn_gossip_tx(peers: Vec<String>, network: Network, tx: Transaction) {
+    if peers.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = broadcast_tx(&peers, network, &tx);
+    });
+}
+
+/// Handles a single incoming hybrid-encrypted peer connection until disconnect.
+pub fn handle_peer_connection(
+    stream: TcpStream,
+    network: Network,
+    shared: Arc<Mutex<NodeState>>,
+) -> Result<(), P2pError> {
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut ch = match SecureChannel::server_handshake(stream, network) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(ip) = peer_ip {
+                let mut guard = shared.lock().expect("node state poisoned");
+                if guard.defense.record_violation(ip, PENALTY_BAD_HANDSHAKE) {
+                    eprintln!("Banned {ip} after repeated failed handshakes");
+                }
+            }
+            return Err(e.into());
+        }
+    };
+
+    loop {
+        let msg: WireMessage = match ch.recv_msg() {
+            Ok(m) => m,
+            Err(TransportError::Io(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    || e.kind() == std::io::ErrorKind::ConnectionReset =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let reply = match msg {
+            WireMessage::Ping { nonce } => WireMessage::Pong { nonce },
+            WireMessage::Announce { listen_addr } => {
+                let mut guard = shared.lock().expect("node state poisoned");
+                let added = guard.add_peer(&listen_addr);
+                if added {
+                    println!("P2P discovered peer {listen_addr} (total peers={})", guard.peers.len());
+                }
+                WireMessage::Ack {
+                    accepted: true,
+                    reason: if added {
+                        format!("registered peer {listen_addr}")
+                    } else {
+                        "peer already known or ignored".to_string()
+                    },
+                }
+            }
+            WireMessage::GetPeers => {
+                let guard = shared.lock().expect("node state poisoned");
+                WireMessage::Peers {
+                    addrs: guard.peers.clone(),
+                }
+            }
+            WireMessage::GetStatus => {
+                let guard = shared.lock().expect("node state poisoned");
+                WireMessage::Status(PeerStatus {
+                    network: guard.chain.network,
+                    height: guard.chain.height(),
+                    tip_hash: guard.chain.tip().hash(),
+                    total_work: guard.chain.total_work().to_string(),
+                    total_issued: guard.chain.total_issued,
+                    mempool_len: guard.chain.mempool.len(),
+                    peer_count: guard.peers.len(),
+                })
+            }
+            WireMessage::GetBlocks {
+                start_height,
+                max_count,
+            } => {
+                let guard = shared.lock().expect("node state poisoned");
+                let count = max_count.min(MAX_SYNC_BATCH) as usize;
+                let start = start_height as usize;
+                let blocks = if start < guard.chain.blocks.len() {
+                    let end = (start + count).min(guard.chain.blocks.len());
+                    guard.chain.blocks[start..end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                WireMessage::Blocks { blocks }
+            }
+            WireMessage::NewBlock { block } => {
+                let hash = block.hash();
+                let h = block.header.height;
+                let (ack, relay_peers) = {
+                    let mut guard = shared.lock().expect("node state poisoned");
+                    if !guard.seen_blocks.mark_new(hash) {
+                        (
+                            WireMessage::Ack {
+                                accepted: true,
+                                reason: "already seen".to_string(),
+                            },
+                            Vec::new(),
+                        )
+                    } else {
+                        match guard.chain.add_block(block.clone()) {
+                            Ok(()) => {
+                                println!(
+                                    "P2P accepted block #{h} (new height={}, gossiping to {} peer(s))",
+                                    guard.chain.height(),
+                                    guard.peers.len()
+                                );
+                                (
+                                    WireMessage::Ack {
+                                        accepted: true,
+                                        reason: format!("accepted block #{h}"),
+                                    },
+                                    guard.peers.clone(),
+                                )
+                            }
+                            Err(e) => {
+                                if let Some(ip) = peer_ip {
+                                    if guard.defense.record_violation(ip, PENALTY_INVALID_BLOCK) {
+                                        eprintln!("Banned {ip} for repeated invalid blocks");
+                                    }
+                                }
+                                (
+                                    WireMessage::Ack {
+                                        accepted: false,
+                                        reason: e.to_string(),
+                                    },
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                    }
+                };
+                if !relay_peers.is_empty() {
+                    spawn_gossip_block(relay_peers, network, block);
+                }
+                ack
+            }
+            WireMessage::NewTx { tx } => {
+                let txid = tx.txid();
+                let txid_short = hex::encode(txid)[..16].to_string();
+                let (ack, relay_peers) = {
+                    let mut guard = shared.lock().expect("node state poisoned");
+                    if !guard.seen_txs.mark_new(txid) {
+                        (
+                            WireMessage::Ack {
+                                accepted: true,
+                                reason: "already seen".to_string(),
+                            },
+                            Vec::new(),
+                        )
+                    } else {
+                        match guard.chain.add_to_mempool(tx.clone()) {
+                            Ok(()) => {
+                                let _ = crate::storage::put_mempool_tx(&guard.chain.data_dir, &tx);
+                                println!(
+                                    "P2P accepted tx {txid_short}... (gossiping to {} peer(s))",
+                                    guard.peers.len()
+                                );
+                                (
+                                    WireMessage::Ack {
+                                        accepted: true,
+                                        reason: format!("accepted tx {txid_short}"),
+                                    },
+                                    guard.peers.clone(),
+                                )
+                            }
+                            Err(e) => {
+                                if let Some(ip) = peer_ip {
+                                    if guard.defense.record_violation(ip, PENALTY_INVALID_TX) {
+                                        eprintln!("Banned {ip} for repeated invalid transactions");
+                                    }
+                                }
+                                (
+                                    WireMessage::Ack {
+                                        accepted: false,
+                                        reason: e.to_string(),
+                                    },
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                    }
+                };
+                if !relay_peers.is_empty() {
+                    spawn_gossip_tx(relay_peers, network, tx);
+                }
+                ack
+            }
+            _ => WireMessage::Ack {
+                accepted: false,
+                reason: "unsupported message".to_string(),
+            },
+        };
+
+        ch.send_msg(&reply)?;
+    }
+}
+
+/// Announces ourselves to a peer, discovers its known peers, and syncs heavier chain if needed.
+fn bootstrap_peer(shared: &Arc<Mutex<NodeState>>, peer: &str) {
+    let (network, self_addr) = {
+        let guard = shared.lock().expect("node state poisoned");
+        (guard.chain.network, guard.self_addr.clone())
+    };
+
+    if let Ok(mut ch) = connect_secure(peer, network) {
+        let _ = ch.send_msg(&WireMessage::Announce {
+            listen_addr: self_addr,
+        });
+        let _ = ch.recv_msg::<WireMessage>();
+
+        if ch.send_msg(&WireMessage::GetPeers).is_ok() {
+            if let Ok(WireMessage::Peers { addrs }) = ch.recv_msg::<WireMessage>() {
+                let mut guard = shared.lock().expect("node state poisoned");
+                for a in addrs {
+                    guard.add_peer(&a);
+                }
+            }
+        }
+    }
+
+    let mut guard = shared.lock().expect("node state poisoned");
+    match sync_from_peer(&mut guard.chain, peer) {
+        Ok((n, true)) => println!(
+            "Reorganized onto heavier chain from {peer} ({n} blocks, new height={})",
+            guard.chain.height()
+        ),
+        Ok((n, false)) if n > 0 => {
+            println!("Synced {n} block(s) from {peer} (height={})", guard.chain.height())
+        }
+        Ok(_) => println!("Already on heaviest known chain vs {peer}"),
+        Err(e) => eprintln!("Initial sync from {peer} failed: {e}"),
+    }
+}
+
+/// Runs the listening QuantaCore P2P node server with peer discovery and gossip relay.
+pub fn run_node(
+    chain: Blockchain,
+    bind_addr: &str,
+    initial_peers: &[String],
+) -> Result<(), P2pError> {
+    let network = chain.network;
+    let state = NodeState::new(chain, bind_addr.to_string(), initial_peers);
+    let shared = Arc::new(Mutex::new(state));
+
+    // Bind first so peers can immediately connect back after Announce.
+    let listener = TcpListener::bind(bind_addr)?;
+    println!(
+        "QuantaCore P2P node listening on {bind_addr} ({network}, hybrid X25519 + ML-KEM-768, gossip enabled)"
+    );
+
+    // Bootstrap against initial seed peers (announce + discover peers + sync/reorg).
+    let seeds: Vec<String> = initial_peers.to_vec();
+    for peer in &seeds {
+        bootstrap_peer(&shared, peer);
+    }
+
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                if let Ok(addr) = stream.peer_addr() {
+                    let ip = addr.ip();
+                    let mut guard = shared.lock().expect("node state poisoned");
+                    if guard.defense.is_banned(ip) {
+                        continue;
+                    }
+                    if !guard.defense.check_rate_limit(ip) {
+                        eprintln!("Rate-limited connection from {ip}");
+                        continue;
+                    }
+                }
+                let peer_label = stream
+                    .peer_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|_| "unknown".to_string());
+                let state_clone = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_peer_connection(stream, network, state_clone) {
+                        eprintln!("Peer {peer_label} disconnected: {e}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("Accept error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seen_cache_deduplicates_and_evicts() {
+        let mut cache = SeenCache::new(2);
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let c = [3u8; 32];
+        assert!(cache.mark_new(a));
+        assert!(!cache.mark_new(a));
+        assert!(cache.mark_new(b));
+        assert!(cache.mark_new(c));
+        // `a` should have been evicted when `c` entered.
+        assert!(cache.mark_new(a));
+    }
+
+    #[test]
+    fn peer_defense_bans_and_rate_limits() {
+        let mut def = PeerDefense::new();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        assert!(!def.is_banned(ip));
+        assert!(!def.record_violation(ip, 50));
+        assert!(!def.is_banned(ip));
+        assert!(def.record_violation(ip, 50));
+        assert!(def.is_banned(ip));
+        assert_eq!(def.active_ban_count(), 1);
+
+        let ip2: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..MAX_CONNS_PER_WINDOW {
+            assert!(def.check_rate_limit(ip2));
+        }
+        assert!(!def.check_rate_limit(ip2));
+    }
+
+    #[test]
+    fn peer_store_persists_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("qcr-peers-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let peers = vec!["127.0.0.1:9333".to_string(), "10.0.0.2:9333".to_string()];
+        save_peers(&dir, &peers).expect("save peers");
+        let loaded = load_peers(&dir);
+        assert_eq!(loaded, peers);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,506 @@
+//! QuantaCore (`QCR`) CLI — Quantum-safe, CPU-minable cryptocurrency node, wallet & miner.
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+use quantacore::chain::Blockchain;
+use quantacore::crypto::{Address, ALGO_ML_DSA_65, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN};
+use quantacore::explorer::run_explorer;
+use quantacore::miner::mine_block;
+use quantacore::p2p::{
+    broadcast_block, broadcast_tx, fetch_peer_list, fetch_peer_status, run_node, sync_from_peer,
+};
+use quantacore::params::{
+    format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, HALVING_INTERVAL,
+    INITIAL_BLOCK_REWARD, MAX_SUPPLY, RETARGET_INTERVAL, TARGET_BLOCK_TIME_SECS,
+};
+use quantacore::pow::{pow_hash, target_to_bits};
+use quantacore::wallet::Wallet;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliNetwork {
+    Mainnet,
+    Devnet,
+}
+
+impl From<CliNetwork> for Network {
+    fn from(value: CliNetwork) -> Self {
+        match value {
+            CliNetwork::Mainnet => Network::Mainnet,
+            CliNetwork::Devnet => Network::Devnet,
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "quantacore",
+    version,
+    about = "QuantaCore (QCR) — Quantum-safe, CPU-minable cryptocurrency (ML-DSA-65 + Argon2id PoW)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Display QuantaCore protocol specification & security parameters.
+    Spec,
+    /// Manage encrypted post-quantum wallets.
+    Wallet {
+        #[command(subcommand)]
+        action: WalletAction,
+    },
+    /// Initialize, inspect, and verify the local blockchain.
+    Chain {
+        #[command(subcommand)]
+        action: ChainAction,
+    },
+    /// Mine QCR blocks on your Windows CPU.
+    Mine {
+        /// Path to wallet file receiving mining rewards.
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Blockchain data directory.
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Number of blocks to mine (0 = mine continuously until Ctrl+C).
+        #[arg(long, default_value_t = 1)]
+        blocks: u64,
+        /// Number of CPU worker threads (defaults to half of logical cores, min 1).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Optional peer node address(es) to broadcast newly mined blocks to.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
+    /// Create and submit quantum-signed (ML-DSA-65) transactions.
+    Tx {
+        #[command(subcommand)]
+        action: TxAction,
+    },
+    /// Run a hybrid post-quantum encrypted (`X25519 + ML-KEM-768`) P2P node.
+    Node {
+        /// Blockchain data directory.
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Local TCP address to listen on.
+        #[arg(long, default_value = "127.0.0.1:9333")]
+        bind: String,
+        /// Initial peer node address(es) to sync from on startup.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
+    /// Interact with a running QuantaCore peer over encrypted P2P.
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
+    /// Benchmark mainnet 64 MiB Argon2id PoW on this CPU and recommend initial_bits.
+    Bench {
+        /// Number of CPU threads to benchmark (defaults to half of logical cores, min 1).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Number of Argon2id hashes per thread.
+        #[arg(long, default_value_t = 4)]
+        samples: u64,
+    },
+    /// Run the built-in dark-mode Web Block Explorer & JSON REST API.
+    Explorer {
+        /// Blockchain data directory.
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// HTTP bind address.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WalletAction {
+    /// Generate a new encrypted ML-DSA-65 wallet.
+    New {
+        /// Output wallet JSON path.
+        #[arg(long, default_value = "./wallet.json")]
+        out: PathBuf,
+        /// Optional password (if omitted, you will be prompted securely).
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Show the public `qcr1...` address of a wallet (no password required).
+    Address {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+    },
+    /// Check confirmed/spendable and immature balance for a wallet.
+    Balance {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChainAction {
+    /// Initialize a new blockchain directory with the deterministic genesis block.
+    Init {
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliNetwork::Devnet)]
+        network: CliNetwork,
+    },
+    /// Display current blockchain height, tip hash, supply, and mempool stats.
+    Status {
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+    },
+    /// Re-verify every block from genesis (PoW + Merkle + ML-DSA-65 + 10B cap).
+    Verify {
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TxAction {
+    /// Sign (ML-DSA-65) and submit a QCR transfer to the mempool.
+    Send {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        amount: String,
+        #[arg(long, default_value = "0.01")]
+        fee: String,
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional peer node address(es) to broadcast the signed transaction to.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PeerAction {
+    /// Query a peer's height, tip hash, and supply over `X25519 + ML-KEM-768`.
+    Status {
+        #[arg(long)]
+        addr: String,
+        #[arg(long, value_enum, default_value_t = CliNetwork::Devnet)]
+        network: CliNetwork,
+    },
+    /// Download and verify missing blocks (or reorg onto a heavier valid fork) from a peer node.
+    Sync {
+        #[arg(long)]
+        addr: String,
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+    },
+    /// List peers discovered by a running node over `X25519 + ML-KEM-768`.
+    List {
+        #[arg(long)]
+        addr: String,
+        #[arg(long, value_enum, default_value_t = CliNetwork::Devnet)]
+        network: CliNetwork,
+    },
+}
+
+fn prompt_password(prompt: &str) -> Result<String> {
+    let pw = rpassword::prompt_password(prompt).context("failed to read password")?;
+    if pw.is_empty() {
+        bail!("password cannot be empty");
+    }
+    Ok(pw)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Spec => {
+            println!("=== {COIN_NAME} ({COIN_TICKER}) Protocol Specification ===");
+            println!("Max Supply         : {} {COIN_TICKER}", format_qcr(MAX_SUPPLY));
+            println!("Target Block Time  : {TARGET_BLOCK_TIME_SECS} seconds");
+            println!(
+                "Initial Reward     : {} {COIN_TICKER}",
+                format_qcr(INITIAL_BLOCK_REWARD)
+            );
+            println!("Halving Interval   : {HALVING_INTERVAL} blocks (~3.8 years)");
+            println!("Difficulty Retarget: every {RETARGET_INTERVAL} blocks (clamped 0.25x..4x)");
+            println!(
+                "Signatures         : ML-DSA-65 (FIPS 204, algo_id=0x{ALGO_ML_DSA_65:02x}, pk={ML_DSA_65_PK_LEN}B, sig={ML_DSA_65_SIG_LEN}B)"
+            );
+            println!("Hashing / Merkle   : BLAKE3 (256-bit, domain-separated)");
+            println!("Addresses          : Bech32m qcr1... (versioned & crypto-agile)");
+            println!("Wallet Encryption  : Argon2id (64 MiB, t=3) + ChaCha20-Poly1305");
+            println!("CPU PoW            : Argon2id (mainnet: 64 MiB, devnet: 1 MiB)");
+            println!("P2P Transport      : Hybrid X25519 + ML-KEM-768 (FIPS 203) + ChaCha20-Poly1305");
+        }
+
+        Commands::Wallet { action } => match action {
+            WalletAction::New { out, password } => {
+                if out.exists() {
+                    bail!("wallet file '{}' already exists; refusing to overwrite", out.display());
+                }
+                let pw = match password {
+                    Some(p) => p,
+                    None => prompt_password("Set wallet password: ")?,
+                };
+                let wallet = Wallet::generate()?;
+                wallet.save_encrypted(&out, &pw)?;
+                println!("Created encrypted ML-DSA-65 wallet: {}", out.display());
+                println!("Address: {}", wallet.address());
+            }
+            WalletAction::Address { wallet } => {
+                let addr = Wallet::read_address_only(&wallet)?;
+                println!("{addr}");
+            }
+            WalletAction::Balance { wallet, data_dir } => {
+                let addr = Wallet::read_address_only(&wallet)?;
+                let chain = Blockchain::load(&data_dir, None)?;
+                let bal = chain.balance_of(&addr);
+                println!("Address   : {addr}");
+                println!("Network   : {}", chain.network);
+                println!("Height    : {}", chain.height());
+                println!("Spendable : {} {COIN_TICKER}", format_qcr(bal.spendable));
+                println!("Immature  : {} {COIN_TICKER}", format_qcr(bal.immature));
+                println!("UTXOs     : {}", bal.utxo_count);
+            }
+        },
+
+        Commands::Chain { action } => match action {
+            ChainAction::Init { data_dir, network } => {
+                let net: Network = network.into();
+                let chain = Blockchain::init(&data_dir, net)?;
+                println!("Initialized {COIN_NAME} ({net}) at {}", data_dir.display());
+                println!("Genesis Hash : {}", hex::encode(chain.tip().hash()));
+                println!("Max Supply   : {} {COIN_TICKER}", format_qcr(MAX_SUPPLY));
+            }
+            ChainAction::Status { data_dir } => {
+                let chain = Blockchain::load(&data_dir, None)?;
+                println!("Network       : {}", chain.network);
+                println!("Height        : {}", chain.height());
+                println!("Tip Hash      : {}", hex::encode(chain.tip().hash()));
+                println!("Difficulty    : 0x{:08x}", chain.tip().header.bits);
+                println!("Total Issued  : {} {COIN_TICKER}", format_qcr(chain.total_issued));
+                println!("Max Supply    : {} {COIN_TICKER}", format_qcr(MAX_SUPPLY));
+                println!("UTXO Count    : {}", chain.utxos.len());
+                println!("Mempool Txs   : {}", chain.mempool.len());
+            }
+            ChainAction::Verify { data_dir } => {
+                let chain = Blockchain::load(&data_dir, None)?;
+                chain.verify_full_chain()?;
+                println!(
+                    "OK: Verified all {} blocks (height 0..={}) on {} — PoW, Merkle roots, ML-DSA-65 signatures, and 10B supply cap valid.",
+                    chain.blocks.len(),
+                    chain.height(),
+                    chain.network
+                );
+            }
+        },
+
+        Commands::Mine {
+            wallet,
+            data_dir,
+            blocks,
+            threads,
+            peers,
+        } => {
+            let miner_addr = Wallet::read_address_only(&wallet)?;
+            let mut chain = Blockchain::load(&data_dir, None)?;
+            let default_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).max(1))
+                .unwrap_or(1);
+            let workers = threads.unwrap_or(default_threads).max(1);
+
+            println!(
+                "Starting {COIN_NAME} CPU miner on {} ({workers} thread(s)) -> {miner_addr}",
+                chain.network
+            );
+
+            let mut mined = 0u64;
+            while blocks == 0 || mined < blocks {
+                let template = chain.create_block_template(miner_addr);
+                let target_height = template.header.height;
+                let tx_count = template.transactions.len();
+                let res = mine_block(template, chain.network, workers);
+                let block_hash = hex::encode(res.block.hash());
+                let nonce = res.block.header.nonce;
+                let mined_block = res.block.clone();
+                chain.add_block(res.block)?;
+                mined += 1;
+                println!(
+                    "Mined block #{target_height} | txs={tx_count} | nonce={nonce} | hashes={} | {:.2} H/s | {:.2}s | hash={}",
+                    res.hashes,
+                    res.hashrate_hps,
+                    res.elapsed_secs,
+                    &block_hash[..16]
+                );
+                if !peers.is_empty() {
+                    for (peer, outcome) in broadcast_block(&peers, chain.network, &mined_block) {
+                        match outcome {
+                            Ok(()) => println!("  -> broadcast block #{target_height} to {peer}: OK"),
+                            Err(e) => eprintln!("  -> broadcast block #{target_height} to {peer} failed: {e}"),
+                        }
+                    }
+                }
+            }
+            println!(
+                "Done. Total issued: {} {COIN_TICKER}",
+                format_qcr(chain.total_issued)
+            );
+        }
+
+        Commands::Tx { action } => match action {
+            TxAction::Send {
+                wallet,
+                to,
+                amount,
+                fee,
+                data_dir,
+                password,
+                peers,
+            } => {
+                let to_addr = Address::decode(&to)?;
+                let amount_quanta = parse_qcr(&amount).map_err(|e| anyhow::anyhow!(e))?;
+                let fee_quanta = parse_qcr(&fee).map_err(|e| anyhow::anyhow!(e))?;
+                let pw = match password {
+                    Some(p) => p,
+                    None => prompt_password("Wallet password: ")?,
+                };
+                let unlocked = Wallet::load_encrypted(&wallet, &pw)?;
+                let mut chain = Blockchain::load(&data_dir, None)?;
+                let txid = chain.create_and_submit_tx(&unlocked, to_addr, amount_quanta, fee_quanta)?;
+                println!("Signed (ML-DSA-65) and added to mempool!");
+                println!("TxID   : {}", hex::encode(txid));
+                println!("To     : {to_addr}");
+                println!("Amount : {} {COIN_TICKER}", format_qcr(amount_quanta));
+                println!("Fee    : {} {COIN_TICKER}", format_qcr(fee_quanta));
+                if !peers.is_empty() {
+                    if let Some(tx) = chain.mempool.iter().find(|t| t.txid() == txid) {
+                        for (peer, outcome) in broadcast_tx(&peers, chain.network, tx) {
+                            match outcome {
+                                Ok(()) => println!("  -> broadcast tx to {peer}: OK"),
+                                Err(e) => eprintln!("  -> broadcast tx to {peer} failed: {e}"),
+                            }
+                        }
+                    }
+                }
+                println!("Run `quantacore mine --wallet <miner_wallet> --data-dir {}` to confirm it.", data_dir.display());
+            }
+        },
+
+        Commands::Node {
+            data_dir,
+            bind,
+            peers,
+        } => {
+            let chain = Blockchain::load(&data_dir, None)?;
+            run_node(chain, &bind, &peers)?;
+        }
+
+        Commands::Peer { action } => match action {
+            PeerAction::Status { addr, network } => {
+                let net: Network = network.into();
+                let st = fetch_peer_status(&addr, net)?;
+                println!("Peer          : {addr}");
+                println!("Network       : {}", st.network);
+                println!("Height        : {}", st.height);
+                println!("Tip Hash      : {}", hex::encode(st.tip_hash));
+                println!("Total Work    : {}", st.total_work);
+                println!("Total Issued  : {} {COIN_TICKER}", format_qcr(st.total_issued));
+                println!("Mempool Txs   : {}", st.mempool_len);
+                println!("Known Peers   : {}", st.peer_count);
+            }
+            PeerAction::Sync { addr, data_dir } => {
+                let mut chain = Blockchain::load(&data_dir, None)?;
+                let (synced, reorged) = sync_from_peer(&mut chain, &addr)?;
+                if reorged {
+                    println!(
+                        "Reorganized onto heavier valid chain from {addr} ({synced} blocks, local height={}, total issued={} {COIN_TICKER})",
+                        chain.height(),
+                        format_qcr(chain.total_issued)
+                    );
+                } else {
+                    println!(
+                        "Synced {synced} block(s) from {addr} (local height={}, total issued={} {COIN_TICKER})",
+                        chain.height(),
+                        format_qcr(chain.total_issued)
+                    );
+                }
+            }
+            PeerAction::List { addr, network } => {
+                let net: Network = network.into();
+                let peers = fetch_peer_list(&addr, net)?;
+                if peers.is_empty() {
+                    println!("No peers known by {addr}");
+                } else {
+                    println!("Peers known by {addr} ({}):", peers.len());
+                    for p in peers {
+                        println!("  - {p}");
+                    }
+                }
+            }
+        },
+
+        Commands::Bench { threads, samples } => {
+            let default_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).max(1))
+                .unwrap_or(1);
+            let workers = threads.unwrap_or(default_threads).max(1);
+            let per_thread = samples.max(1);
+
+            println!(
+                "Benchmarking mainnet Argon2id PoW (64 MiB, t=1, p=1) on {workers} thread(s) x {per_thread} hash(es)..."
+            );
+            let start = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for tid in 0..workers {
+                    scope.spawn(move || {
+                        for i in 0..per_thread {
+                            let mut hdr = [0u8; 96];
+                            hdr[0..8].copy_from_slice(&(tid as u64).to_le_bytes());
+                            hdr[8..16].copy_from_slice(&i.to_le_bytes());
+                            let _ = pow_hash(&hdr, Network::Mainnet);
+                        }
+                    });
+                }
+            });
+            let elapsed = start.elapsed().as_secs_f64().max(0.0001);
+            let total_hashes = (workers as u64) * per_thread;
+            let hps = total_hashes as f64 / elapsed;
+            let expected_hashes_per_block = (hps * TARGET_BLOCK_TIME_SECS as f64).max(1.0);
+
+            // target = 2^256 / expected_hashes_per_block
+            let log2_target = (256.0 - expected_hashes_per_block.log2()).clamp(1.0, 255.999);
+            let exp_bytes = (log2_target / 8.0).ceil() as usize; // 1..=32
+            let top_bits = log2_target - ((exp_bytes - 1) as f64 * 8.0); // (0, 8]
+            let lead_byte = 2.0_f64.powf(top_bits).round().clamp(1.0, 255.0) as u8;
+            let mut target = [0u8; 32];
+            let lead_idx = 32 - exp_bytes;
+            target[lead_idx] = lead_byte;
+            for b in target.iter_mut().skip(lead_idx + 1) {
+                *b = 0xff;
+            }
+            let rec_bits = target_to_bits(&target);
+
+            println!("Total hashes : {total_hashes}");
+            println!("Elapsed      : {elapsed:.2}s");
+            println!("Hashrate     : {hps:.2} H/s");
+            println!("Target 60s   : ~{expected_hashes_per_block:.0} hashes/block");
+            println!("Recommended  : initial_bits = 0x{rec_bits:08x} (current mainnet: 0x{:08x})", Network::Mainnet.initial_bits());
+        }
+
+        Commands::Explorer { data_dir, bind } => {
+            run_explorer(&data_dir, &bind)?;
+        }
+    }
+
+    Ok(())
+}

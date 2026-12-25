@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+
+# Release packages
+/dist/
+
+# Local blockchain data & runtime state
+/data/
+/testnet-data/
+/mainnet-data/
+*.redb
+*.redb-lock
+peers.json
+chain.json
+mempool.json
+
+# Wallet keystores (NEVER commit private wallets!)
+wallet*.json
+*.wallet
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+*.tmp

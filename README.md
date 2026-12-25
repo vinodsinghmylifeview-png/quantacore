@@ -1,0 +1,68 @@
+# QuantaCore (`QCR`)
+
+**QuantaCore (`QCR`)** is a quantum-safe, CPU-minable UTXO cryptocurrency written in **Rust**, designed to run and mine natively on normal Windows PCs.
+
+## Key Features
+- **Quantum-Safe Signatures:** NIST **FIPS 204 `ML-DSA-65`** (Dilithium3, Security Category 3)
+- **Fast Quantum-Resistant Hashing:** **BLAKE3** (256-bit, domain-separated)
+- **Crypto-Agile Addresses:** Versioned Bech32m `qcr1...` addresses (1-byte algorithm tag)
+- **CPU-Friendly Mining (Windows):** Memory-hard **Argon2id** Proof-of-Work with configurable thread count
+- **Encrypted Wallets:** **Argon2id** KDF + **ChaCha20-Poly1305** AEAD + `zeroize` memory wiping
+- **Hard Supply Cap:** Fixed **10,000,000,000 QCR** (8 decimals, 60s target block time, 2,500 QCR initial reward, halving every 2,000,000 blocks)
+
+See [SPEC.md](SPEC.md) for full protocol and consensus details.
+
+## Quick Start (Windows PowerShell)
+
+```powershell
+# Build release binary
+cargo build --release
+
+# Print full specification
+.\target\release\quantacore.exe spec
+
+# Create encrypted quantum-safe wallets
+.\target\release\quantacore.exe wallet new --out alice.json
+.\target\release\quantacore.exe wallet new --out bob.json
+
+# Initialize local devnet chain
+.\target\release\quantacore.exe chain init --data-dir .\data --network devnet
+
+# Mine blocks on your CPU (uses half of logical cores by default, or pass --threads 4)
+.\target\release\quantacore.exe mine --wallet alice.json --data-dir .\data --blocks 4 --threads 4
+
+# Check balance
+.\target\release\quantacore.exe wallet balance --wallet alice.json --data-dir .\data
+
+# Send QCR (signed with ML-DSA-65)
+$bob = .\target\release\quantacore.exe wallet address --wallet bob.json
+.\target\release\quantacore.exe tx send --wallet alice.json --to $bob --amount 50 --fee 0.01 --data-dir .\data
+
+# Mine 1 block to confirm the transaction, then verify the whole chain
+.\target\release\quantacore.exe mine --wallet alice.json --data-dir .\data --blocks 1
+.\target\release\quantacore.exe chain verify --data-dir .\data
+```
+
+## P2P Networking (`X25519 + ML-KEM-768` Hybrid Encryption)
+
+```powershell
+# Terminal 1: Start Node A
+.\target\release\quantacore.exe node --data-dir .\dataA --bind 127.0.0.1:9333
+
+# Terminal 2: Query Node A over encrypted hybrid PQ channel
+.\target\release\quantacore.exe peer status --addr 127.0.0.1:9333 --network devnet
+
+# Sync Node B from Node A
+.\target\release\quantacore.exe chain init --data-dir .\dataB --network devnet
+.\target\release\quantacore.exe peer sync --addr 127.0.0.1:9333 --data-dir .\dataB
+
+# Mine and automatically broadcast new blocks to Node A
+.\target\release\quantacore.exe mine --wallet alice.json --data-dir .\dataB --blocks 1 --peer 127.0.0.1:9333
+```
+
+## Windows Desktop GUI (`quantacore-gui.exe`)
+
+```powershell
+# Launch the native Windows wallet & one-click CPU miner GUI
+.\target\release\quantacore-gui.exe
+```

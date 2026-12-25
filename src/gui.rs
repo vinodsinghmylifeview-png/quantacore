@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use quantacore::chain::Blockchain;
-use quantacore::crypto::Address;
+use quantacore::crypto::{algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
 use quantacore::miner::mine_block_cancellable;
 use quantacore::p2p::{broadcast_block, broadcast_tx, run_node, sync_from_peer};
 use quantacore::params::{
@@ -60,6 +60,12 @@ struct QuantaCoreApp {
     node_bind: String,
     node_running: bool,
 
+    // Wallet creation / recovery options
+    wallet_algo_id: u8,
+    use_mnemonic: bool,
+    last_mnemonic: String,
+    restore_phrase: String,
+
     // Wallet snapshot
     address: String,
     network_label: String,
@@ -106,6 +112,10 @@ impl Default for QuantaCoreApp {
             peer_addr: String::new(),
             node_bind: format!("127.0.0.1:{DEFAULT_P2P_PORT}"),
             node_running: false,
+            wallet_algo_id: ALGO_ML_DSA_65,
+            use_mnemonic: true,
+            last_mnemonic: String::new(),
+            restore_phrase: String::new(),
             address: String::new(),
             network_label: "not loaded".to_string(),
             chain_height: 0,
@@ -186,7 +196,7 @@ impl QuantaCoreApp {
 
     fn create_wallet(&mut self) {
         if self.password.is_empty() {
-            self.log("Error: enter a password first to encrypt your ML-DSA-65 wallet.");
+            self.log("Error: enter a password first to encrypt your post-quantum wallet.");
             return;
         }
         let path = PathBuf::from(&self.wallet_path);
@@ -197,17 +207,69 @@ impl QuantaCoreApp {
             ));
             return;
         }
-        match Wallet::generate().and_then(|w| {
+        let algo = self.wallet_algo_id;
+        let result = if self.use_mnemonic {
+            Wallet::generate_with_mnemonic(algo).and_then(|(w, phrase)| {
+                let addr = w.address().encode();
+                w.save_encrypted(&path, &self.password)?;
+                Ok((addr, Some(phrase)))
+            })
+        } else {
+            Wallet::generate_with_algo(algo).and_then(|w| {
+                let addr = w.address().encode();
+                w.save_encrypted(&path, &self.password)?;
+                Ok((addr, None))
+            })
+        };
+        match result {
+            Ok((addr, maybe_phrase)) => {
+                self.address = addr.clone();
+                if let Some(phrase) = maybe_phrase {
+                    self.last_mnemonic = phrase;
+                    self.log(format!(
+                        "Created {} wallet with 24-word BIP-39 recovery phrase: {addr}",
+                        algo_name(algo)
+                    ));
+                } else {
+                    self.last_mnemonic.clear();
+                    self.log(format!("Created {} wallet: {addr}", algo_name(algo)));
+                }
+                self.refresh_status();
+            }
+            Err(e) => self.log(format!("Failed to create wallet: {e}")),
+        }
+    }
+
+    fn restore_wallet(&mut self) {
+        if self.password.is_empty() {
+            self.log("Error: enter a password first to encrypt the restored wallet.");
+            return;
+        }
+        if self.restore_phrase.trim().is_empty() {
+            self.log("Error: paste your 24-word BIP-39 recovery phrase.");
+            return;
+        }
+        let path = PathBuf::from(&self.wallet_path);
+        if path.exists() {
+            self.log(format!(
+                "Error: '{}' already exists. Choose a different Wallet File path.",
+                path.display()
+            ));
+            return;
+        }
+        let algo = self.wallet_algo_id;
+        match Wallet::restore_from_mnemonic(algo, &self.restore_phrase).and_then(|w| {
             let addr = w.address().encode();
             w.save_encrypted(&path, &self.password)?;
             Ok(addr)
         }) {
             Ok(addr) => {
                 self.address = addr.clone();
-                self.log(format!("Created encrypted ML-DSA-65 wallet: {addr}"));
+                self.restore_phrase.clear();
+                self.log(format!("Restored {} wallet: {addr}", algo_name(algo)));
                 self.refresh_status();
             }
-            Err(e) => self.log(format!("Failed to create wallet: {e}")),
+            Err(e) => self.log(format!("Restore failed: {e}")),
         }
     }
 
@@ -585,6 +647,59 @@ impl eframe::App for QuantaCoreApp {
                             ui.label("Local Node Bind:");
                             ui.text_edit_singleline(&mut self.node_bind);
                             ui.end_row();
+                            ui.label("Signature Algo:");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.wallet_algo_id,
+                                    ALGO_ML_DSA_65,
+                                    "ML-DSA-65 (FIPS 204)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.wallet_algo_id,
+                                    ALGO_SLH_DSA_SHAKE_128F,
+                                    "SLH-DSA (FIPS 205)",
+                                );
+                                ui.checkbox(&mut self.use_mnemonic, "24-word seed");
+                            });
+                            ui.end_row();
+                        });
+
+                    if !self.last_mnemonic.is_empty() {
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 205, 80),
+                            "Save this 24-word recovery phrase offline (shown once):",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.last_mnemonic)
+                                    .desired_rows(2)
+                                    .interactive(false)
+                                    .desired_width(520.0),
+                            );
+                            ui.vertical(|ui| {
+                                if ui.button("Copy Seed").clicked() {
+                                    ui.output_mut(|o| o.copied_text = self.last_mnemonic.clone());
+                                    self.log("Copied 24-word recovery phrase to clipboard.");
+                                }
+                                if ui.button("Hide").clicked() {
+                                    self.last_mnemonic.clear();
+                                }
+                            });
+                        });
+                    }
+
+                    egui::CollapsingHeader::new("Restore Wallet from 24-Word Seed Phrase")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.restore_phrase)
+                                    .desired_rows(2)
+                                    .hint_text("Paste your 24 BIP-39 words separated by spaces..."),
+                            );
+                            if ui.button("Restore Wallet").clicked() {
+                                self.restore_wallet();
+                            }
                         });
 
                     ui.add_space(4.0);

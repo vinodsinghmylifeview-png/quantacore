@@ -1,0 +1,43 @@
+name: QuantaCore CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full test suite (locked)
+        run: cargo test --locked
+
+      - name: Build Windows release binaries (locked)
+        run: cargo build --release --locked
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          Get-FileHash target/release/quantacore.exe, target/release/quantacore-gui.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $([System.IO.Path]::GetFileName($_.Path))" } |
+            Out-File SHA256SUMS.txt -Encoding utf8
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quantacore-win64
+          path: |
+            target/release/quantacore.exe
+            target/release/quantacore-gui.exe
+            SHA256SUMS.txt

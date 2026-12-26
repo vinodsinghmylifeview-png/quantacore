@@ -10,6 +10,12 @@
 - **Encrypted Wallets:** **Argon2id** KDF + **ChaCha20-Poly1305** AEAD + `zeroize` memory wiping
 - **Hard Supply Cap:** Fixed **10,000,000,000 QCR** (8 decimals, 60s target block time, 2,500 QCR initial reward, halving every 2,000,000 blocks)
 
+## Official Genesis Hashes
+| Network | Genesis Block Hash (`Block #0`) |
+| :--- | :--- |
+| **`mainnet`** | `a69abe1ebd0b132cfcb0d8c50624297eff86be38c6280015605f23f386aa3b14` |
+| **`devnet`** | `775830bdde75e691c14878da2768e19c40623d0312a23be90b8dc9a9b0585970` |
+
 See [SPEC.md](SPEC.md) for full protocol and consensus details.
 
 ## Quick Start (Windows PowerShell)

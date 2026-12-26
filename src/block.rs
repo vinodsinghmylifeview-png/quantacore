@@ -102,3 +102,21 @@ impl Block {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH};
+
+    #[test]
+    fn genesis_hashes_match_locked_constants() {
+        assert_eq!(
+            hex::encode(Block::genesis(Network::Mainnet).hash()),
+            MAINNET_GENESIS_HASH
+        );
+        assert_eq!(
+            hex::encode(Block::genesis(Network::Devnet).hash()),
+            DEVNET_GENESIS_HASH
+        );
+    }
+}

@@ -54,6 +54,12 @@ pub const MAX_REORG_DEPTH: u64 = 100;
 /// Default P2P listen port for QuantaCore nodes.
 pub const DEFAULT_P2P_PORT: u16 = 9333;
 
+/// Locked official genesis block hashes (extra tamper guard, just like Bitcoin Core).
+pub const MAINNET_GENESIS_HASH: &str =
+    "a69abe1ebd0b132cfcb0d8c50624297eff86be38c6280015605f23f386aa3b14";
+pub const DEVNET_GENESIS_HASH: &str =
+    "775830bdde75e691c14878da2768e19c40623d0312a23be90b8dc9a9b0585970";
+
 /// Default bootstrap seed nodes (populate with verified operator endpoints for public launch).
 pub const DEFAULT_MAINNET_SEEDS: &[&str] = &[];
 pub const DEFAULT_DEVNET_SEEDS: &[&str] = &[];

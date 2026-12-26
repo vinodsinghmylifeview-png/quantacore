@@ -140,7 +140,15 @@ impl Default for QuantaCoreApp {
                 "Welcome to {COIN_NAME} ({COIN_TICKER}) — ML-DSA-65 | X25519 + ML-KEM-768 | Argon2id PoW | redb"
             )],
         };
-        app.refresh_status();
+        // Only read the lightweight public address on startup so the GUI opens instantly
+        // even when chain.redb has tens of thousands of blocks.
+        let wallet_p = PathBuf::from(&app.wallet_path);
+        if wallet_p.exists() {
+            if let Ok(addr) = Wallet::read_address_only(&wallet_p) {
+                app.address = addr.encode();
+            }
+        }
+        app.log("Ready. Click 'Refresh' to load your chain balance, or 'Init Mainnet' / 'Init Devnet' for a new folder.");
         app
     }
 }

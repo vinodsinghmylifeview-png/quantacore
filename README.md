@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/quantacore-logo.svg" alt="QuantaCore (QCR) Logo" width="140" />
+</p>
+
 # QuantaCore (`QCR`)
 
 **QuantaCore (`QCR`)** is a quantum-safe, CPU-minable UTXO cryptocurrency written in **Rust**, designed to run and mine natively on normal Windows PCs.

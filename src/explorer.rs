@@ -40,6 +40,11 @@ fn handle_http(mut stream: TcpStream, data_dir: &PathBuf) -> std::io::Result<()>
 
     let (status, content_type, body) = match route {
         "/" | "/index.html" => (200, "text/html; charset=utf-8", render_index_html()),
+        "/logo.svg" => (
+            200,
+            "image/svg+xml",
+            include_str!("../assets/quantacore-logo.svg").to_string(),
+        ),
         "/api/status" => handle_status(data_dir),
         "/api/blocks" => handle_blocks(data_dir, query),
         _ if route.starts_with("/api/block/") => {
@@ -241,6 +246,7 @@ fn render_index_html() -> String {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>QuantaCore (QCR) Block Explorer</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg" />
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
@@ -266,7 +272,7 @@ fn render_index_html() -> String {
 </head>
 <body>
 <div class="wrap">
-  <h1>QuantaCore (QCR) Block Explorer</h1>
+  <h1><img src="/logo.svg" alt="QCR" style="width:32px;height:32px;vertical-align:middle;margin-right:10px;border-radius:7px;" />QuantaCore (QCR) Block Explorer</h1>
   <div class="sub">Post-Quantum UTXO Ledger &bull; ML-DSA-65 (FIPS 204) &bull; X25519 + ML-KEM-768 &bull; Argon2id PoW &bull; redb</div>
 
   <div class="cards">

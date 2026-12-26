@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1321"/>
+      <stop offset="100%" stop-color="#070a11"/>
+    </linearGradient>
+    <linearGradient id="qGrad" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#6ee7ff"/>
+      <stop offset="48%" stop-color="#2b8aff"/>
+      <stop offset="100%" stop-color="#7c5cff"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a5f3fc"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <filter id="glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded dark background badge -->
+  <rect width="512" height="512" rx="108" fill="url(#bgGrad)"/>
+
+  <!-- Subtle outer quantum ring -->
+  <circle cx="256" cy="256" r="204" fill="none" stroke="#1e2c48" stroke-width="2" stroke-dasharray="10 10"/>
+
+  <!-- Outer hexagonal quantum shield (forms the stylized Q body) -->
+  <path d="M256 76 L412 166 L412 346 L256 436 L100 346 L100 166 Z"
+        fill="none" stroke="url(#qGrad)" stroke-width="26" stroke-linejoin="round" filter="url(#glow)"/>
+
+  <!-- Inner beveled hexagon (lattice layer) -->
+  <path d="M256 128 L367 192 L367 320 L256 384 L145 320 L145 192 Z"
+        fill="#0f182a" stroke="#263d66" stroke-width="4" stroke-linejoin="round"/>
+
+  <!-- Quantum lattice cross-lines -->
+  <g stroke="#2c5084" stroke-width="2.5" opacity="0.85">
+    <line x1="256" y1="128" x2="256" y2="206"/>
+    <line x1="367" y1="192" x2="299" y2="231"/>
+    <line x1="145" y1="192" x2="213" y2="231"/>
+    <line x1="145" y1="320" x2="213" y2="281"/>
+    <line x1="256" y1="384" x2="256" y2="306"/>
+  </g>
+
+  <!-- Central crystalline quantum core -->
+  <polygon points="256,196 308,226 308,286 256,316 204,286 204,226"
+           fill="url(#coreGrad)" opacity="0.18"/>
+  <polygon points="256,204 301,230 301,282 256,308 211,282 211,230"
+           fill="none" stroke="url(#coreGrad)" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="256,226 282,256 256,286 230,256"
+           fill="url(#coreGrad)" filter="url(#glow)"/>
+
+  <!-- Crisp stylized Q tail piercing bottom-right of the shield -->
+  <line x1="296" y1="296" x2="404" y2="404"
+        stroke="#070a11" stroke-width="44" stroke-linecap="round"/>
+  <line x1="296" y1="296" x2="404" y2="404"
+        stroke="url(#qGrad)" stroke-width="26" stroke-linecap="round" filter="url(#glow)"/>
+
+  <!-- Corner node dots -->
+  <g fill="#7ce8ff">
+    <circle cx="256" cy="128" r="6"/>
+    <circle cx="367" cy="192" r="6"/>
+    <circle cx="145" cy="192" r="6"/>
+    <circle cx="145" cy="320" r="6"/>
+    <circle cx="256" cy="384" r="6"/>
+  </g>
+</svg>

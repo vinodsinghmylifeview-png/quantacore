@@ -474,6 +474,23 @@ fn main() -> Result<()> {
                 let block_hash = hex::encode(res.block.hash());
                 let nonce = res.block.header.nonce;
                 let mined_block = res.block.clone();
+
+                // When connected to peers on mainnet, confirm acceptance BEFORE committing locally
+                // so losing a PoW race never traps this miner on a stale local fork.
+                if require_peer {
+                    let seed = &peers[0];
+                    let rejected = broadcast_block(std::slice::from_ref(seed), chain.network, &mined_block)
+                        .into_iter()
+                        .find_map(|(p, r)| r.err().map(|e| (p, e)));
+                    if let Some((p, err_msg)) = rejected {
+                        println!(
+                            "Stale/rejected block #{target_height} by {p} ({err_msg}) — discarding & syncing..."
+                        );
+                        let _ = sync_from_peer(&mut chain, &p);
+                        continue;
+                    }
+                }
+
                 chain.add_block(res.block)?;
                 mined += 1;
                 println!(
@@ -483,7 +500,7 @@ fn main() -> Result<()> {
                     res.elapsed_secs,
                     &block_hash[..16]
                 );
-                if !peers.is_empty() {
+                if !require_peer && !peers.is_empty() {
                     for (peer, outcome) in broadcast_block(&peers, chain.network, &mined_block) {
                         match outcome {
                             Ok(()) => println!("  -> broadcast block #{target_height} to {peer}: OK"),

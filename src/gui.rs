@@ -556,6 +556,24 @@ impl QuantaCoreApp {
                         let nonce = res.block.header.nonce;
                         let timestamp = res.block.header.timestamp;
                         let block_clone = res.block.clone();
+
+                        // When connected to a peer, broadcast FIRST before committing locally
+                        // so losing a PoW race never traps this miner on a stale local fork.
+                        if !peer.is_empty() {
+                            let outcomes =
+                                broadcast_block(&[peer.clone()], chain.network, &block_clone);
+                            let rejected = outcomes
+                                .into_iter()
+                                .find_map(|(p, r)| r.err().map(|e| (p, e)));
+                            if let Some((p, err_msg)) = rejected {
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Stale/rejected #{height} by {p} ({err_msg}) — discarding & syncing..."
+                                )));
+                                let _ = sync_from_peer(&mut chain, &p);
+                                continue;
+                            }
+                        }
+
                         match chain.add_block(res.block) {
                             Ok(()) => {
                                 let _ = tx.send(MinerEvent::BlockMined {
@@ -569,17 +587,6 @@ impl QuantaCoreApp {
                                     total_work: chain.total_work().to_string(),
                                     txs: tx_count,
                                 });
-                                if !peer.is_empty() {
-                                    for (p, outcome) in
-                                        broadcast_block(&[peer.clone()], chain.network, &block_clone)
-                                    {
-                                        if let Err(e) = outcome {
-                                            let _ = tx.send(MinerEvent::Log(format!(
-                                                "Broadcast #{height} to {p} failed: {e}"
-                                            )));
-                                        }
-                                    }
-                                }
                             }
                             Err(e) => {
                                 let _ = tx.send(MinerEvent::Log(format!("Block rejected: {e}")));

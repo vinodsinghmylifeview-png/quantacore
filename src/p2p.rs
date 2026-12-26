@@ -44,6 +44,8 @@ pub enum P2pError {
     UnexpectedResponse,
     #[error("peer rejected request: {0}")]
     Rejected(String),
+    #[error("incomplete sync from peer (expected height {expected}, reached {got})")]
+    IncompleteSync { expected: u64, got: u64 },
 }
 
 /// Summary status returned by a peer.
@@ -333,7 +335,10 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
             _ => return Err(P2pError::UnexpectedResponse),
         };
         if batch.is_empty() {
-            break;
+            return Err(P2pError::IncompleteSync {
+                expected: peer_status.height,
+                got: chain.height(),
+            });
         }
         for block in batch {
             match chain.add_block(block) {
@@ -350,7 +355,16 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
         }
     }
 
-    if !fork_detected && (peer_work <= chain.total_work() || peer_status.tip_hash == chain.tip().hash()) {
+    if !fork_detected && chain.height() < peer_status.height {
+        return Err(P2pError::IncompleteSync {
+            expected: peer_status.height,
+            got: chain.height(),
+        });
+    }
+
+    if !fork_detected
+        && (peer_work <= chain.total_work() || peer_status.tip_hash == chain.tip().hash())
+    {
         return Ok((synced, false));
     }
 
@@ -370,7 +384,10 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
             _ => return Err(P2pError::UnexpectedResponse),
         };
         if batch.is_empty() {
-            break;
+            return Err(P2pError::IncompleteSync {
+                expected: peer_status.height,
+                got: candidate.len().saturating_sub(1) as u64,
+            });
         }
         next_h += batch.len() as u64;
         candidate.extend(batch);
@@ -406,6 +423,47 @@ pub fn verify_peer_and_sync(
     }
     let (synced, reorged) = sync_from_peer(chain, addr)?;
     Ok((status, synced, reorged))
+}
+
+/// Checks **all** peers in `peers` for fallback resilience and picks the first reachable
+/// peer that passes `network`, `genesis_hash`, and complete-sync verification.
+///
+/// If a peer returns a `network` or `genesis_hash` mismatch, rejects immediately so miners
+/// never silently ignore a wrong-network configuration.
+///
+/// Returns `(active_peer_addr, peer_status, blocks_synced, did_reorg)`.
+pub fn verify_any_peer_and_sync(
+    chain: &mut Blockchain,
+    peers: &[String],
+) -> Result<(String, PeerStatus, u64, bool), P2pError> {
+    if peers.is_empty() {
+        return Err(P2pError::Rejected("no peers configured".to_string()));
+    }
+    let mut last_err: Option<P2pError> = None;
+    let mut best_status: Option<(String, PeerStatus)> = None;
+    let mut total_synced = 0u64;
+    let mut any_reorg = false;
+
+    for addr in peers {
+        match verify_peer_and_sync(chain, addr) {
+            Ok((st, synced, reorged)) => {
+                total_synced = total_synced.saturating_add(synced);
+                any_reorg |= reorged;
+                best_status = Some((addr.clone(), st));
+            }
+            Err(P2pError::Rejected(msg)) => {
+                return Err(P2pError::Rejected(msg));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    match best_status {
+        Some((active, st)) => Ok((active, st, total_synced, any_reorg)),
+        None => Err(last_err.unwrap_or_else(|| P2pError::Rejected("all peers unreachable".to_string()))),
+    }
 }
 
 /// Broadcasts a newly mined block to a list of peers (best-effort per peer).

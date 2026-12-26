@@ -13,7 +13,7 @@ use quantacore::explorer::run_explorer;
 use quantacore::miner::mine_block;
 use quantacore::p2p::{
     broadcast_block, broadcast_tx, fetch_peer_list, fetch_peer_status, run_node, sync_from_peer,
-    verify_peer_and_sync,
+    verify_any_peer_and_sync,
 };
 use quantacore::params::{
     format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, HALVING_INTERVAL,
@@ -425,12 +425,18 @@ fn main() -> Result<()> {
             }
 
             if require_peer {
-                let seed = &peers[0];
-                println!("Verifying network & genesis hash and syncing from {seed}...");
-                let (st, synced, reorged) = verify_peer_and_sync(&mut chain, seed)
-                    .with_context(|| format!("mainnet peer check failed for {seed}; refusing to mine offline"))?;
                 println!(
-                    "Peer OK: net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
+                    "Running full local chain verification (PoW, Merkle, PQC sigs, 10B cap) across {} block(s)...",
+                    chain.blocks.len()
+                );
+                chain
+                    .verify_full_chain()
+                    .context("local chain failed full verification; refusing to mine on mainnet")?;
+                println!("Verifying network & genesis hash across {} peer(s)...", peers.len());
+                let (active, st, synced, reorged) = verify_any_peer_and_sync(&mut chain, &peers)
+                    .context("mainnet peer check failed across all configured peers; refusing to mine offline")?;
+                println!(
+                    "Peer OK ({active}): net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
                     st.network,
                     &hex::encode(st.genesis_hash)[..12],
                     chain.height()
@@ -445,24 +451,23 @@ fn main() -> Result<()> {
             let mut mined = 0u64;
             while blocks == 0 || mined < blocks {
                 if require_peer {
-                    // Pause cleanly if peer disconnects or re-sync if our chain fell behind.
-                    let seed = &peers[0];
-                    match verify_peer_and_sync(&mut chain, seed) {
-                        Ok((_, synced, reorged)) => {
+                    // Pause cleanly if all peers disconnect or re-sync if our chain fell behind.
+                    match verify_any_peer_and_sync(&mut chain, &peers) {
+                        Ok((active, _, synced, reorged)) => {
                             if reorged {
                                 println!(
-                                    "Chain updated via heavier valid fork from {seed} (height={}); resuming.",
+                                    "Chain updated via heavier valid fork from {active} (height={}); resuming.",
                                     chain.height()
                                 );
                             } else if synced > 0 {
                                 println!(
-                                    "Local chain was stale; synced {synced} block(s) from {seed} (height={}).",
+                                    "Local chain was stale; synced {synced} block(s) from {active} (height={}).",
                                     chain.height()
                                 );
                             }
                         }
                         Err(e) => {
-                            bail!("Pausing mainnet mining — peer {seed} unreachable or invalid: {e}");
+                            bail!("Pausing mainnet mining — all peers unreachable or invalid: {e}");
                         }
                     }
                 }

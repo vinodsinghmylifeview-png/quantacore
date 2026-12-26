@@ -9,7 +9,9 @@ use std::sync::Arc;
 use quantacore::chain::Blockchain;
 use quantacore::crypto::{algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
 use quantacore::miner::mine_block_cancellable;
-use quantacore::p2p::{broadcast_block, broadcast_tx, run_node, sync_from_peer, verify_peer_and_sync};
+use quantacore::p2p::{
+    broadcast_block, broadcast_tx, run_node, sync_from_peer, verify_any_peer_and_sync,
+};
 use quantacore::params::{
     format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_P2P_PORT, MAX_SUPPLY,
 };
@@ -478,22 +480,38 @@ impl QuantaCoreApp {
         };
 
         let threads = self.threads.max(1);
-        let peer = self.peer_addr.trim().to_string();
+        let peer_list: Vec<String> = self
+            .peer_addr
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let peer = peer_list.first().cloned().unwrap_or_default();
 
-        // Mainnet safety gate: require live peer, verify network + genesis hash, and sync first.
+        // Mainnet safety gate: full local verification + multi-peer check/sync first.
         // Devnet offline mining continues to work identically as before.
         let require_peer = chain.network == Network::Mainnet;
-        if require_peer && peer.is_empty() {
+        if require_peer && peer_list.is_empty() {
             self.log(
-                "Mainnet mining blocked: enter a live Peer address (e.g. 100.x.x.x:9333) first so network ID, genesis hash, and chain state can be verified.",
+                "Mainnet mining blocked: enter one or more Peer addresses (comma-separated, e.g. 127.0.0.1:9333) first.",
             );
             return;
         }
         if require_peer {
-            match verify_peer_and_sync(&mut chain, &peer) {
-                Ok((st, synced, reorged)) => {
+            if let Err(e) = chain.verify_full_chain() {
+                self.log(format!(
+                    "Mainnet mining blocked — local chain verification failed: {e}"
+                ));
+                return;
+            }
+            self.log(format!(
+                "Local chain full verification OK ({} block(s)).",
+                chain.blocks.len()
+            ));
+            match verify_any_peer_and_sync(&mut chain, &peer_list) {
+                Ok((active, st, synced, reorged)) => {
                     self.log(format!(
-                        "Mainnet peer verified: net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
+                        "Mainnet peer verified ({active}): net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
                         st.network,
                         &hex::encode(st.genesis_hash)[..12],
                         chain.height()
@@ -522,23 +540,23 @@ impl QuantaCoreApp {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if require_peer {
-                    match verify_peer_and_sync(&mut chain, &peer) {
-                        Ok((_, synced, reorged)) => {
+                    match verify_any_peer_and_sync(&mut chain, &peer_list) {
+                        Ok((active, _, synced, reorged)) => {
                             if reorged {
                                 let _ = tx.send(MinerEvent::Log(format!(
-                                    "Heavier valid chain received from {peer} (height={}); switching.",
+                                    "Heavier valid chain received from {active} (height={}); switching.",
                                     chain.height()
                                 )));
                             } else if synced > 0 {
                                 let _ = tx.send(MinerEvent::Log(format!(
-                                    "Synced {synced} newer block(s) from {peer} (height={}).",
+                                    "Synced {synced} newer block(s) from {active} (height={}).",
                                     chain.height()
                                 )));
                             }
                         }
                         Err(e) => {
                             let _ = tx.send(MinerEvent::Log(format!(
-                                "Mining PAUSED — peer {peer} disconnected or stale/invalid: {e}"
+                                "Mining PAUSED — all peers disconnected or stale/invalid: {e}"
                             )));
                             break;
                         }

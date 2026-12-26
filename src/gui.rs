@@ -35,6 +35,14 @@ struct BlockRow {
     timestamp: u64,
 }
 
+#[derive(Debug, Clone)]
+struct TxDetailRow {
+    txid: String,
+    is_coinbase: bool,
+    algo: String,
+    outputs: Vec<(String, String)>, // (amount_qcr, address)
+}
+
 enum MinerEvent {
     BlockMined {
         height: u64,
@@ -82,6 +90,9 @@ struct QuantaCoreApp {
 
     // Explorer snapshot
     recent_blocks: Vec<BlockRow>,
+    selected_block_height: Option<u64>,
+    selected_block_confs: u64,
+    selected_block_txs: Vec<TxDetailRow>,
 
     // Send form
     send_to: String,
@@ -130,6 +141,9 @@ impl Default for QuantaCoreApp {
             immature: 0,
             utxo_count: 0,
             recent_blocks: Vec::new(),
+            selected_block_height: None,
+            selected_block_confs: 0,
+            selected_block_txs: Vec::new(),
             send_to: String::new(),
             send_amount: "10".to_string(),
             send_fee: "0.01".to_string(),
@@ -225,6 +239,46 @@ impl QuantaCoreApp {
                     timestamp: b.header.timestamp,
                 })
                 .collect();
+        }
+    }
+
+    fn inspect_block(&mut self, height: u64) {
+        let data_p = PathBuf::from(&self.data_dir);
+        match Blockchain::load(&data_p, None) {
+            Ok(chain) => {
+                if let Some(blk) = chain.blocks.get(height as usize) {
+                    self.selected_block_height = Some(height);
+                    self.selected_block_confs = chain.height().saturating_sub(height) + 1;
+                    self.selected_block_txs = blk
+                        .transactions
+                        .iter()
+                        .map(|tx| {
+                            let algo = if tx.is_coinbase() {
+                                "Coinbase".to_string()
+                            } else {
+                                tx.inputs
+                                    .first()
+                                    .map(|i| algo_name(i.algo_id).to_string())
+                                    .unwrap_or_else(|| "Unknown".to_string())
+                            };
+                            let outputs = tx
+                                .outputs
+                                .iter()
+                                .map(|o| (format_qcr(o.amount), o.address().encode()))
+                                .collect();
+                            TxDetailRow {
+                                txid: hex::encode(tx.txid()),
+                                is_coinbase: tx.is_coinbase(),
+                                algo,
+                                outputs,
+                            }
+                        })
+                        .collect();
+                } else {
+                    self.log(format!("Block #{height} not found in local DB."));
+                }
+            }
+            Err(e) => self.log(format!("Inspect block failed: {e}")),
         }
     }
 
@@ -956,31 +1010,72 @@ impl eframe::App for QuantaCoreApp {
                         self.refresh_status();
                     }
                 });
+                if let Some(sel_h) = self.selected_block_height {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!(
+                                "Block #{sel_h} Details — {} confirmation(s)",
+                                self.selected_block_confs
+                            ));
+                            if ui.button("Close").clicked() {
+                                self.selected_block_height = None;
+                                self.selected_block_txs.clear();
+                            }
+                        });
+                        for tx in &self.selected_block_txs {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(if tx.is_coinbase {
+                                    "Coinbase Reward".to_string()
+                                } else {
+                                    format!("Transfer ({})", tx.algo)
+                                })
+                                .strong(),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.monospace(format!("TxID: {}", tx.txid));
+                                if ui.small_button("Copy").clicked() {
+                                    ui.output_mut(|o| o.copied_text = tx.txid.clone());
+                                }
+                            });
+                            for (amt, addr) in &tx.outputs {
+                                ui.monospace(format!("  -> {amt} {COIN_TICKER} to {addr}"));
+                            }
+                        }
+                    });
+                }
                 ui.add_space(6.0);
+                let mut inspect_target: Option<u64> = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new("explorer_grid")
                         .striped(true)
-                        .spacing([16.0, 6.0])
+                        .spacing([14.0, 6.0])
                         .show(ui, |ui| {
                             ui.strong("Height");
                             ui.strong("Txs");
                             ui.strong("Bits");
                             ui.strong("Nonce");
-                            ui.strong("Timestamp");
                             ui.strong("Hash");
+                            ui.strong("Action");
                             ui.end_row();
 
                             for row in &self.recent_blocks {
-                                ui.monospace(row.height.to_string());
+                                ui.monospace(format!("#{}", row.height));
                                 ui.monospace(row.tx_count.to_string());
                                 ui.monospace(format!("0x{:08x}", row.bits));
                                 ui.monospace(row.nonce.to_string());
-                                ui.monospace(row.timestamp.to_string());
                                 ui.monospace(&row.hash_short);
+                                if ui.small_button("Inspect").clicked() {
+                                    inspect_target = Some(row.height);
+                                }
                                 ui.end_row();
                             }
                         });
                 });
+                if let Some(h) = inspect_target {
+                    self.inspect_block(h);
+                }
             }
 
             Tab::Logs => {

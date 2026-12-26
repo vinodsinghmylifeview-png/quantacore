@@ -42,6 +42,10 @@ fn handle_http(mut stream: TcpStream, data_dir: &PathBuf) -> std::io::Result<()>
         "/" | "/index.html" => (200, "text/html; charset=utf-8", render_index_html()),
         "/api/status" => handle_status(data_dir),
         "/api/blocks" => handle_blocks(data_dir, query),
+        _ if route.starts_with("/api/block/") => {
+            let h_str = &route["/api/block/".len()..];
+            handle_block_detail(data_dir, h_str)
+        }
         _ if route.starts_with("/api/address/") => {
             let addr_str = &route["/api/address/".len()..];
             handle_address(data_dir, addr_str)
@@ -130,6 +134,76 @@ fn handle_blocks(data_dir: &Path, query: &str) -> (u16, &'static str, String) {
     }
 }
 
+fn handle_block_detail(data_dir: &Path, h_str: &str) -> (u16, &'static str, String) {
+    let height: u64 = match h_str.trim().parse() {
+        Ok(h) => h,
+        Err(_) => {
+            return (
+                400,
+                "application/json",
+                r#"{"error":"invalid block height"}"#.to_string(),
+            )
+        }
+    };
+    match Blockchain::load(data_dir, None) {
+        Ok(chain) => {
+            let Some(blk) = chain.blocks.get(height as usize) else {
+                return (
+                    404,
+                    "application/json",
+                    r#"{"error":"block not found"}"#.to_string(),
+                );
+            };
+            let confirmations = chain.height().saturating_sub(height) + 1;
+            let txs: Vec<serde_json::Value> = blk
+                .transactions
+                .iter()
+                .map(|tx| {
+                    let outputs: Vec<serde_json::Value> = tx
+                        .outputs
+                        .iter()
+                        .map(|o| {
+                            serde_json::json!({
+                                "address": o.address().encode(),
+                                "amount_qcr": format_qcr(o.amount),
+                                "algo": crate::crypto::algo_name(o.algo_id)
+                            })
+                        })
+                        .collect();
+                    let algo = tx
+                        .inputs
+                        .first()
+                        .map(|i| crate::crypto::algo_name(i.algo_id))
+                        .unwrap_or("coinbase");
+                    serde_json::json!({
+                        "txid": hex::encode(tx.txid()),
+                        "is_coinbase": tx.is_coinbase(),
+                        "algo": if tx.is_coinbase() { "Coinbase" } else { algo },
+                        "outputs": outputs
+                    })
+                })
+                .collect();
+            let json = serde_json::json!({
+                "height": blk.header.height,
+                "hash": hex::encode(blk.hash()),
+                "prev_hash": hex::encode(blk.header.prev_hash),
+                "merkle_root": hex::encode(blk.header.merkle_root),
+                "bits": format!("0x{:08x}", blk.header.bits),
+                "nonce": blk.header.nonce,
+                "timestamp": blk.header.timestamp,
+                "confirmations": confirmations,
+                "transactions": txs
+            });
+            (200, "application/json", json.to_string())
+        }
+        Err(e) => (
+            500,
+            "application/json",
+            serde_json::json!({ "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
 fn handle_address(data_dir: &Path, addr_str: &str) -> (u16, &'static str, String) {
     let addr = match Address::decode(addr_str.trim()) {
         Ok(a) => a,
@@ -209,9 +283,10 @@ fn render_index_html() -> String {
     <button onclick="lookupAddr()">Check Balance</button>
   </div>
   <div id="addrResult"></div>
+  <div id="blockDetail" class="card" style="display:none;margin-bottom:18px;"></div>
 
   <table>
-    <thead><tr><th>Height</th><th>Txs</th><th>Bits</th><th>Nonce</th><th>Timestamp</th><th>Hash</th></tr></thead>
+    <thead><tr><th>Height</th><th>Txs</th><th>Bits</th><th>Nonce</th><th>Timestamp</th><th>Hash (click row for Tx details)</th></tr></thead>
     <tbody id="blocks"><tr><td colspan="6">Loading blocks...</td></tr></tbody>
   </table>
 </div>
@@ -230,9 +305,24 @@ async function refresh() {
     document.getElementById('supply').textContent = st.total_issued_qcr.split('.')[0] + ' QCR';
     const tbody = document.getElementById('blocks');
     tbody.innerHTML = blks.map(b =>
-      `<tr><td>${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td>${b.nonce}</td><td>${b.timestamp}</td><td>${b.hash.slice(0,24)}...</td></tr>`
+      `<tr style="cursor:pointer" onclick="showBlock(${b.height})"><td>#${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td>${b.nonce}</td><td>${b.timestamp}</td><td>${b.hash.slice(0,24)}...</td></tr>`
     ).join('');
   } catch (e) { console.error(e); }
+}
+async function showBlock(h) {
+  const box = document.getElementById('blockDetail');
+  const r = await fetch('/api/block/' + h);
+  const b = await r.json();
+  if (!r.ok) { box.style.display='block'; box.innerHTML=`<span class="err">${b.error}</span>`; return; }
+  const txHtml = b.transactions.map(t => {
+    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address}`).join('<br/>');
+    return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid #243047;font-family:ui-monospace,monospace;font-size:12px;">
+      <b>${t.is_coinbase ? 'Coinbase Reward' : 'Transfer (' + t.algo + ')'}</b><br/>
+      TxID: ${t.txid}<br/>${outs}</div>`;
+  }).join('');
+  box.style.display='block';
+  box.innerHTML = `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
+    <span style="font-family:ui-monospace,monospace;font-size:12px;color:#8b949e;">Hash: ${b.hash}</span>${txHtml}`;
 }
 async function lookupAddr() {
   const addr = document.getElementById('addrInput').value.trim();

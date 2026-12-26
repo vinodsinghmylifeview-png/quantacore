@@ -59,6 +59,7 @@ struct QuantaCoreApp {
     peer_addr: String,
     node_bind: String,
     node_running: bool,
+    external_node_detected: bool,
 
     // Wallet creation / recovery options
     wallet_algo_id: u8,
@@ -112,6 +113,7 @@ impl Default for QuantaCoreApp {
             peer_addr: String::new(),
             node_bind: format!("127.0.0.1:{DEFAULT_P2P_PORT}"),
             node_running: false,
+            external_node_detected: false,
             wallet_algo_id: ALGO_ML_DSA_65,
             use_mnemonic: true,
             last_mnemonic: String::new(),
@@ -148,12 +150,33 @@ impl Default for QuantaCoreApp {
                 app.address = addr.encode();
             }
         }
+        app.detect_external_node();
         app.log("Ready. Click 'Refresh' to load your chain balance, or 'Init Mainnet' / 'Init Devnet' for a new folder.");
         app
     }
 }
 
 impl QuantaCoreApp {
+    fn detect_external_node(&mut self) {
+        if self.node_running {
+            self.external_node_detected = false;
+            return;
+        }
+        // Convert wildcard bind (`0.0.0.0:9333`) to loopback (`127.0.0.1:9333`) for probing.
+        let probe = self
+            .node_bind
+            .trim()
+            .replace("0.0.0.0:", "127.0.0.1:");
+        if let Ok(sock_addr) = probe.parse::<std::net::SocketAddr>() {
+            self.external_node_detected = std::net::TcpStream::connect_timeout(
+                &sock_addr,
+                std::time::Duration::from_millis(120),
+            )
+            .is_ok();
+        } else {
+            self.external_node_detected = false;
+        }
+    }
     fn log(&mut self, msg: impl Into<String>) {
         self.logs.push(msg.into());
         if self.logs.len() > 250 {
@@ -162,6 +185,7 @@ impl QuantaCoreApp {
     }
 
     fn refresh_status(&mut self) {
+        self.detect_external_node();
         let wallet_p = PathBuf::from(&self.wallet_path);
         let data_p = PathBuf::from(&self.data_dir);
 
@@ -784,15 +808,22 @@ impl eframe::App for QuantaCoreApp {
                         if ui.button("Sync Peer").clicked() {
                             self.sync_peer();
                         }
-                        if !self.node_running {
-                            if ui.button("Start Local Node").clicked() {
-                                self.start_local_node();
-                            }
-                        } else {
+                        if self.node_running {
                             ui.label(
                                 egui::RichText::new("● Node Running")
                                     .color(egui::Color32::from_rgb(80, 220, 120)),
                             );
+                        } else if self.external_node_detected {
+                            ui.add_enabled(false, egui::Button::new("Start Local Node"))
+                                .on_disabled_hover_text(
+                                    "A node is already running on this port (external Seed Node detected).",
+                                );
+                            ui.label(
+                                egui::RichText::new("● Seed Node Active")
+                                    .color(egui::Color32::from_rgb(90, 210, 255)),
+                            );
+                        } else if ui.button("Start Local Node").clicked() {
+                            self.start_local_node();
                         }
                     });
                 });

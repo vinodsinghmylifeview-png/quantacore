@@ -17,7 +17,9 @@ use quantacore::chain::{Blockchain, ChainError};
 use quantacore::crypto::Address;
 use quantacore::miner::mine_block;
 use quantacore::p2p::WireMessage;
-use quantacore::params::{block_reward, parse_qcr, Network, MIN_RELAY_FEE, QUANTA_PER_QCR};
+use quantacore::params::{
+    block_reward, parse_qcr, Network, MAX_REORG_DEPTH, MIN_RELAY_FEE, QUANTA_PER_QCR,
+};
 use quantacore::tx::{Transaction, TxError, TxInput, TxOutput, TX_VERSION};
 use quantacore::wallet::{Wallet, WalletError};
 
@@ -299,4 +301,43 @@ fn adversarial_parsers_never_panic() {
     for frame in bad_frames {
         assert!(serde_json::from_slice::<WireMessage>(frame).is_err());
     }
+}
+
+#[test]
+fn deep_reorg_over_max_depth_is_rejected() {
+    let dir_a = temp_dir("deep-a");
+    let dir_b = temp_dir("deep-b");
+    let alice = Wallet::generate().expect("alice");
+    let bob = Wallet::generate().expect("bob");
+
+    let mut chain_a = Blockchain::init(&dir_a, Network::Devnet).expect("init A");
+    let mut chain_b = Blockchain::init(&dir_b, Network::Devnet).expect("init B");
+
+    // Diverge right after genesis by MAX_REORG_DEPTH + 1 blocks on A and +2 on B.
+    let a_len = MAX_REORG_DEPTH + 1;
+    let b_len = MAX_REORG_DEPTH + 2;
+    for _ in 0..a_len {
+        let tpl = chain_a.create_block_template(alice.address());
+        chain_a
+            .add_block(mine_block(tpl, Network::Devnet, 2).block)
+            .expect("mine A");
+    }
+    for _ in 0..b_len {
+        let tpl = chain_b.create_block_template(bob.address());
+        chain_b
+            .add_block(mine_block(tpl, Network::Devnet, 2).block)
+            .expect("mine B");
+    }
+
+    // Chain A must reject the deep competing reorg (depth = 101 > 100).
+    let res = chain_a.try_reorg(chain_b.blocks.clone());
+    assert!(matches!(
+        res,
+        Err(ChainError::DeepReorgRejected { depth, max })
+            if depth == a_len && max == MAX_REORG_DEPTH
+    ));
+    assert_eq!(chain_a.height(), a_len);
+
+    cleanup(&dir_a);
+    cleanup(&dir_b);
 }

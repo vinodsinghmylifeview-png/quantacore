@@ -11,7 +11,7 @@ use crate::block::{Block, BlockHeader, BLOCK_VERSION};
 use crate::crypto::{Address, Hash32};
 use crate::params::{
     block_reward, Network, MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES,
-    MAX_MEMPOOL_TXS, MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
+    MAX_MEMPOOL_TXS, MAX_REORG_DEPTH, MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
 };
 use crate::pow::{block_work, hash_meets_target, retarget_bits};
 use crate::storage::{self, StorageError, DB_FILE};
@@ -71,6 +71,8 @@ pub enum ChainError {
     FeeTooLow { got: u64, min: u64 },
     #[error("mempool is full ({0})")]
     MempoolFull(String),
+    #[error("deep reorganization rejected (depth={depth} blocks exceeds MAX_REORG_DEPTH={max})")]
+    DeepReorgRejected { depth: u64, max: u64 },
     #[error("chain data directory not initialized; run `quantacore chain init` first")]
     NotInitialized,
     #[error("network mismatch: chain is {chain}, requested {requested}")]
@@ -251,6 +253,26 @@ impl Blockchain {
             .fold(0u128, |acc, b| acc.saturating_add(block_work(b.header.bits)));
         if candidate_work <= self.total_work() {
             return Ok(false);
+        }
+
+        // Enforce MAX_REORG_DEPTH on competing forks (initial sync from genesis has depth 0).
+        if self.height() > 0 {
+            let check_len = self.blocks.len().min(candidate_blocks.len());
+            let mut common_height = 0u64;
+            for i in 0..check_len {
+                if self.blocks[i].hash() == candidate_blocks[i].hash() {
+                    common_height = i as u64;
+                } else {
+                    break;
+                }
+            }
+            let reorg_depth = self.height().saturating_sub(common_height);
+            if reorg_depth > MAX_REORG_DEPTH {
+                return Err(ChainError::DeepReorgRejected {
+                    depth: reorg_depth,
+                    max: MAX_REORG_DEPTH,
+                });
+            }
         }
 
         // Validate candidate chain completely in isolation before touching local state.

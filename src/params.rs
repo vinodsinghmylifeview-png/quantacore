@@ -46,6 +46,10 @@ pub const MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 pub const MIN_RELAY_FEE: u64 = 1_000;
 /// Maximum allowed clock drift into the future for block timestamps (seconds).
 pub const MAX_FUTURE_DRIFT_SECS: u64 = 120;
+/// Maximum allowed competing-fork reorganization depth (blocks).
+/// Protects confirmed history against deep 51% rewrites while allowing normal
+/// short forks and full initial sync from genesis (`height == 0`).
+pub const MAX_REORG_DEPTH: u64 = 100;
 
 /// Default P2P listen port for QuantaCore nodes.
 pub const DEFAULT_P2P_PORT: u16 = 9333;

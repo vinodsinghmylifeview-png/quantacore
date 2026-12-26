@@ -50,6 +50,7 @@ pub enum P2pError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerStatus {
     pub network: Network,
+    pub genesis_hash: Hash32,
     pub height: u64,
     pub tip_hash: Hash32,
     /// Decimal string of cumulative `u128` Proof-of-Work (lossless in JSON).
@@ -303,6 +304,14 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
             chain.network, peer_status.network
         )));
     }
+    let local_genesis = chain.blocks[0].hash();
+    if peer_status.genesis_hash != local_genesis {
+        return Err(P2pError::Rejected(format!(
+            "genesis hash mismatch: local={}, peer={}",
+            hex::encode(local_genesis),
+            hex::encode(peer_status.genesis_hash)
+        )));
+    }
 
     let peer_work: u128 = peer_status.total_work.parse().unwrap_or(0);
     let local_work = chain.total_work();
@@ -370,6 +379,33 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
     let candidate_len = candidate.len() as u64;
     let reorged = chain.try_reorg(candidate)?;
     Ok((if reorged { candidate_len } else { synced }, reorged))
+}
+
+/// Pre-mining safety check for `mainnet`: connects to `addr`, verifies matching
+/// `network` and `genesis_hash`, and syncs/validates any missing blocks or heavier fork.
+///
+/// Returns `(peer_status, blocks_synced, did_reorg)`.
+pub fn verify_peer_and_sync(
+    chain: &mut Blockchain,
+    addr: &str,
+) -> Result<(PeerStatus, u64, bool), P2pError> {
+    let status = fetch_peer_status(addr, chain.network)?;
+    if status.network != chain.network {
+        return Err(P2pError::Rejected(format!(
+            "network mismatch: local={}, peer={}",
+            chain.network, status.network
+        )));
+    }
+    let local_genesis = chain.blocks[0].hash();
+    if status.genesis_hash != local_genesis {
+        return Err(P2pError::Rejected(format!(
+            "genesis hash mismatch: local={}, peer={}",
+            hex::encode(local_genesis),
+            hex::encode(status.genesis_hash)
+        )));
+    }
+    let (synced, reorged) = sync_from_peer(chain, addr)?;
+    Ok((status, synced, reorged))
 }
 
 /// Broadcasts a newly mined block to a list of peers (best-effort per peer).
@@ -503,6 +539,7 @@ pub fn handle_peer_connection(
                 let guard = shared.lock().expect("node state poisoned");
                 WireMessage::Status(PeerStatus {
                     network: guard.chain.network,
+                    genesis_hash: guard.chain.blocks[0].hash(),
                     height: guard.chain.height(),
                     tip_hash: guard.chain.tip().hash(),
                     total_work: guard.chain.total_work().to_string(),

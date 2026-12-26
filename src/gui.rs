@@ -9,7 +9,7 @@ use std::sync::Arc;
 use quantacore::chain::Blockchain;
 use quantacore::crypto::{algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
 use quantacore::miner::mine_block_cancellable;
-use quantacore::p2p::{broadcast_block, broadcast_tx, run_node, sync_from_peer};
+use quantacore::p2p::{broadcast_block, broadcast_tx, run_node, sync_from_peer, verify_peer_and_sync};
 use quantacore::params::{
     format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_P2P_PORT, MAX_SUPPLY,
 };
@@ -447,6 +447,36 @@ impl QuantaCoreApp {
 
         let threads = self.threads.max(1);
         let peer = self.peer_addr.trim().to_string();
+
+        // Mainnet safety gate: require live peer, verify network + genesis hash, and sync first.
+        // Devnet offline mining continues to work identically as before.
+        let require_peer = chain.network == Network::Mainnet;
+        if require_peer && peer.is_empty() {
+            self.log(
+                "Mainnet mining blocked: enter a live Peer address (e.g. 100.x.x.x:9333) first so network ID, genesis hash, and chain state can be verified.",
+            );
+            return;
+        }
+        if require_peer {
+            match verify_peer_and_sync(&mut chain, &peer) {
+                Ok((st, synced, reorged)) => {
+                    self.log(format!(
+                        "Mainnet peer verified: net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
+                        st.network,
+                        &hex::encode(st.genesis_hash)[..12],
+                        chain.height()
+                    ));
+                    self.refresh_status();
+                }
+                Err(e) => {
+                    self.log(format!(
+                        "Mainnet mining blocked — peer check/sync failed: {e}"
+                    ));
+                    return;
+                }
+            }
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Arc::clone(&stop);
         let (tx, rx): (Sender<MinerEvent>, Receiver<MinerEvent>) = channel();
@@ -459,6 +489,30 @@ impl QuantaCoreApp {
 
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
+                if require_peer {
+                    match verify_peer_and_sync(&mut chain, &peer) {
+                        Ok((_, synced, reorged)) => {
+                            if reorged {
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Heavier valid chain received from {peer} (height={}); switching.",
+                                    chain.height()
+                                )));
+                            } else if synced > 0 {
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Synced {synced} newer block(s) from {peer} (height={}).",
+                                    chain.height()
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(MinerEvent::Log(format!(
+                                "Mining PAUSED — peer {peer} disconnected or stale/invalid: {e}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+
                 let template = chain.create_block_template(miner_addr);
                 let height = template.header.height;
                 let tx_count = template.transactions.len();

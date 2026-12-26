@@ -13,6 +13,7 @@ use quantacore::explorer::run_explorer;
 use quantacore::miner::mine_block;
 use quantacore::p2p::{
     broadcast_block, broadcast_tx, fetch_peer_list, fetch_peer_status, run_node, sync_from_peer,
+    verify_peer_and_sync,
 };
 use quantacore::params::{
     format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, HALVING_INTERVAL,
@@ -76,8 +77,12 @@ enum Commands {
         #[arg(long)]
         threads: Option<usize>,
         /// Optional peer node address(es) to broadcast newly mined blocks to.
+        /// REQUIRED on `mainnet` (unless `--allow-solo-seed` is explicitly set).
         #[arg(long = "peer")]
         peers: Vec<String>,
+        /// Allow mining on `mainnet` without a peer (ONLY for bootstrapping the very first seed node).
+        #[arg(long, default_value_t = false)]
+        allow_solo_seed: bool,
     },
     /// Create and submit quantum-signed (ML-DSA-65) transactions.
     Tx {
@@ -402,6 +407,7 @@ fn main() -> Result<()> {
             blocks,
             threads,
             peers,
+            allow_solo_seed,
         } => {
             let miner_addr = Wallet::read_address_only(&wallet)?;
             let mut chain = Blockchain::load(&data_dir, None)?;
@@ -410,6 +416,27 @@ fn main() -> Result<()> {
                 .unwrap_or(1);
             let workers = threads.unwrap_or(default_threads).max(1);
 
+            // Mainnet safety gate: require live peer, matching network + genesis hash, and sync first.
+            let require_peer = chain.network == Network::Mainnet && !allow_solo_seed;
+            if require_peer && peers.is_empty() {
+                bail!(
+                    "Mainnet mining requires at least one --peer <host:port> connection (to verify genesis hash, network ID, and sync). On devnet, offline mining works directly. Use --allow-solo-seed only when bootstrapping the very first mainnet seed."
+                );
+            }
+
+            if require_peer {
+                let seed = &peers[0];
+                println!("Verifying network & genesis hash and syncing from {seed}...");
+                let (st, synced, reorged) = verify_peer_and_sync(&mut chain, seed)
+                    .with_context(|| format!("mainnet peer check failed for {seed}; refusing to mine offline"))?;
+                println!(
+                    "Peer OK: net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
+                    st.network,
+                    &hex::encode(st.genesis_hash)[..12],
+                    chain.height()
+                );
+            }
+
             println!(
                 "Starting {COIN_NAME} CPU miner on {} ({workers} thread(s)) -> {miner_addr}",
                 chain.network
@@ -417,6 +444,29 @@ fn main() -> Result<()> {
 
             let mut mined = 0u64;
             while blocks == 0 || mined < blocks {
+                if require_peer {
+                    // Pause cleanly if peer disconnects or re-sync if our chain fell behind.
+                    let seed = &peers[0];
+                    match verify_peer_and_sync(&mut chain, seed) {
+                        Ok((_, synced, reorged)) => {
+                            if reorged {
+                                println!(
+                                    "Chain updated via heavier valid fork from {seed} (height={}); resuming.",
+                                    chain.height()
+                                );
+                            } else if synced > 0 {
+                                println!(
+                                    "Local chain was stale; synced {synced} block(s) from {seed} (height={}).",
+                                    chain.height()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            bail!("Pausing mainnet mining — peer {seed} unreachable or invalid: {e}");
+                        }
+                    }
+                }
+
                 let template = chain.create_block_template(miner_addr);
                 let target_height = template.header.height;
                 let tx_count = template.transactions.len();

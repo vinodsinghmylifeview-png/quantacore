@@ -602,9 +602,16 @@ pub fn handle_peer_connection(
                                 )
                             }
                             Err(e) => {
-                                if let Some(ip) = peer_ip {
-                                    if guard.defense.record_violation(ip, PENALTY_INVALID_BLOCK) {
-                                        eprintln!("Banned {ip} for repeated invalid blocks");
+                                // Do not ban honest miners who simply lost a PoW race (stale height/prev_hash).
+                                let is_stale_race = matches!(
+                                    e,
+                                    ChainError::BadHeight { .. } | ChainError::BadPrevHash
+                                );
+                                if !is_stale_race {
+                                    if let Some(ip) = peer_ip {
+                                        if guard.defense.record_violation(ip, PENALTY_INVALID_BLOCK) {
+                                            eprintln!("Banned {ip} for repeated invalid blocks");
+                                        }
                                     }
                                 }
                                 (

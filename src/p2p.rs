@@ -490,10 +490,19 @@ pub fn handle_peer_connection(
     let mut ch = match SecureChannel::server_handshake(stream, network) {
         Ok(c) => c,
         Err(e) => {
-            if let Some(ip) = peer_ip {
-                let mut guard = shared.lock().expect("node state poisoned");
-                if guard.defense.record_violation(ip, PENALTY_BAD_HANDSHAKE) {
-                    eprintln!("Banned {ip} after repeated failed handshakes");
+            // Do not penalize clean immediate disconnects from port/health probes.
+            let is_probe = matches!(
+                &e,
+                TransportError::Io(io_err)
+                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+                        || io_err.kind() == std::io::ErrorKind::ConnectionReset
+            );
+            if !is_probe {
+                if let Some(ip) = peer_ip {
+                    let mut guard = shared.lock().expect("node state poisoned");
+                    if guard.defense.record_violation(ip, PENALTY_BAD_HANDSHAKE) {
+                        eprintln!("Banned {ip} after repeated failed handshakes");
+                    }
                 }
             }
             return Err(e.into());

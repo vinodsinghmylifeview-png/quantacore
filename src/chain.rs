@@ -378,6 +378,19 @@ impl Blockchain {
         Ok(())
     }
 
+    /// Merges any newly submitted transactions from `chain.redb`'s mempool table
+    /// into this in-memory `Blockchain` without reloading historical blocks.
+    pub fn refresh_mempool(&mut self) -> Result<usize, ChainError> {
+        let disk_txs = storage::load_mempool(&self.data_dir)?;
+        let mut added = 0usize;
+        for tx in disk_txs {
+            if self.add_to_mempool(tx).is_ok() {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
     /// Computes spendable and immature balances for `addr` at the current tip height.
     pub fn balance_of(&self, addr: &Address) -> Balance {
         let height = self.height();

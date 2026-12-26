@@ -472,6 +472,7 @@ fn main() -> Result<()> {
                     }
                 }
 
+                let _ = chain.refresh_mempool();
                 let template = chain.create_block_template(miner_addr);
                 let target_height = template.header.height;
                 let tx_count = template.transactions.len();

@@ -190,6 +190,21 @@ pub fn put_mempool_tx(data_dir: &Path, tx: &Transaction) -> Result<(), StorageEr
     Ok(())
 }
 
+/// Reads only the mempool table (fast O(mempool_size) refresh without reloading blocks).
+pub fn load_mempool(data_dir: &Path) -> Result<Vec<Transaction>, StorageError> {
+    let db = open_db(data_dir)?;
+    let read_txn = db.begin_read()?;
+    let mp_tbl = read_txn.open_table(MEMPOOL_TABLE)?;
+    let mut mempool = Vec::new();
+    for entry in mp_tbl.iter()? {
+        let (_, val) = entry?;
+        if let Ok(tx) = bincode::deserialize::<Transaction>(val.value()) {
+            mempool.push(tx);
+        }
+    }
+    Ok(mempool)
+}
+
 /// Loads network, all blocks (ordered by height), and mempool transactions from `chain.redb`.
 pub fn load_all(data_dir: &Path) -> Result<(Network, Vec<Block>, Vec<Transaction>), StorageError> {
     let db = open_db(data_dir)?;

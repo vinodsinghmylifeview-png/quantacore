@@ -20,6 +20,8 @@ use crate::wallet::Wallet;
 
 const CHAIN_FILE: &str = "chain.json";
 const MEMPOOL_FILE: &str = "mempool.json";
+/// Number of trailing blocks used for Median Time Past (MTP) consensus validation.
+const MTP_WINDOW: usize = 11;
 
 #[derive(Debug, Error)]
 pub enum ChainError {
@@ -45,6 +47,8 @@ pub enum ChainError {
     FutureTimestamp { got: u64, max: u64 },
     #[error("block timestamp {got} is earlier than previous block {prev}")]
     TimestampBackwards { got: u64, prev: u64 },
+    #[error("block timestamp {got} is earlier than Median Time Past ({mtp})")]
+    TimestampBeforeMtp { got: u64, mtp: u64 },
     #[error("block has no transactions")]
     EmptyBlock,
     #[error("block exceeds max transaction count ({MAX_BLOCK_TXS})")]
@@ -230,6 +234,19 @@ impl Blockchain {
         self.blocks.last().expect("chain always has genesis block")
     }
 
+    /// Computes the **Median Time Past (MTP)** over up to the last `11` blocks.
+    /// Protects difficulty retargeting against single-miner timestamp manipulation.
+    pub fn median_time_past(&self) -> u64 {
+        let len = self.blocks.len();
+        let start = len.saturating_sub(MTP_WINDOW);
+        let mut ts: Vec<u64> = self.blocks[start..]
+            .iter()
+            .map(|b| b.header.timestamp)
+            .collect();
+        ts.sort_unstable();
+        ts[ts.len() / 2]
+    }
+
     /// Cumulative Proof-of-Work across all blocks in this chain.
     pub fn total_work(&self) -> u128 {
         self.blocks
@@ -346,7 +363,9 @@ impl Blockchain {
         transactions.extend(selected_txs);
 
         let merkle_root = Block::compute_merkle_root(&transactions);
-        let now = unix_now().max(self.tip().header.timestamp);
+        let now = unix_now()
+            .max(self.tip().header.timestamp)
+            .max(self.median_time_past());
 
         let header = BlockHeader {
             version: BLOCK_VERSION,
@@ -593,6 +612,13 @@ impl Blockchain {
             return Err(ChainError::TimestampBackwards {
                 got: block.header.timestamp,
                 prev: prev.header.timestamp,
+            });
+        }
+        let mtp = self.median_time_past();
+        if block.header.timestamp < mtp {
+            return Err(ChainError::TimestampBeforeMtp {
+                got: block.header.timestamp,
+                mtp,
             });
         }
         if verify_pow_and_sigs {

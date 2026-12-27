@@ -203,4 +203,60 @@ mod tests {
         assert!(block_work(medium) > block_work(easy));
         assert!(block_work(easy) > 0);
     }
+
+    #[test]
+    fn retarget_clamps_extreme_timestamps_and_never_overflows() {
+        let base = Network::Mainnet.initial_bits();
+        // Zero elapsed time -> clamped to 0.25x (4x harder).
+        let fast = retarget_bits(base, 0, Network::Mainnet);
+        let fast_1 = retarget_bits(base, 1, Network::Mainnet);
+        assert_eq!(fast, fast_1);
+        assert!(bits_to_target(fast) < bits_to_target(base));
+
+        // Huge elapsed time (u64::MAX) -> clamped to 4x easier (and never overflows or exceeds limit).
+        let slow = retarget_bits(base, u64::MAX, Network::Mainnet);
+        assert!(bits_to_target(slow) <= bits_to_target(Network::Mainnet.pow_limit_bits()));
+        assert!(bits_to_target(slow) >= bits_to_target(base));
+    }
+
+    #[test]
+    fn ten_thousand_block_difficulty_simulation_converges() {
+        let mut bits = Network::Mainnet.initial_bits();
+        let target_time = Network::Mainnet.target_block_time_secs() as f64;
+        let mut base_hashrate = 30.0_f64; // normal 4-thread Windows CPU
+        let mut window_time = 0.0_f64;
+        let mut steady_sum = 0.0_f64;
+        let mut steady_count = 0u64;
+
+        for height in 1..=10_000u64 {
+            // Simulate sudden 10x miner surge at block 2,000 and 10x drop at block 6,000.
+            if height == 2_000 {
+                base_hashrate = 300.0;
+            } else if height == 6_000 {
+                base_hashrate = 30.0;
+            }
+
+            let expected_hashes = block_work(bits) as f64;
+            let block_secs = (expected_hashes / base_hashrate).max(1.0);
+            window_time += block_secs;
+
+            // Measure steady-state block times well after each shock.
+            if (4_000..5_000).contains(&height) || (8_000..9_000).contains(&height) {
+                steady_sum += block_secs;
+                steady_count += 1;
+            }
+
+            if height % RETARGET_INTERVAL == 0 {
+                bits = retarget_bits(bits, window_time.round() as u64, Network::Mainnet);
+                window_time = 0.0;
+            }
+        }
+
+        let avg_steady = steady_sum / steady_count as f64;
+        // Must converge near the 60s target after both 10x surge and 10x drop.
+        assert!(
+            avg_steady > target_time * 0.7 && avg_steady < target_time * 1.3,
+            "expected steady avg block time near 60s, got {avg_steady:.2}s"
+        );
+    }
 }

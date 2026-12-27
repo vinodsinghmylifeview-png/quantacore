@@ -33,7 +33,6 @@ struct BlockRow {
     bits: u32,
     nonce: u64,
     hash_short: String,
-    timestamp: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +48,6 @@ enum MinerEvent {
         height: u64,
         bits: u32,
         nonce: u64,
-        timestamp: u64,
         hash_short: String,
         hashrate_hps: f64,
         total_issued: u64,
@@ -241,7 +239,6 @@ impl QuantaCoreApp {
                     bits: b.header.bits,
                     nonce: b.header.nonce,
                     hash_short: hex::encode(b.hash())[..16].to_string(),
-                    timestamp: b.header.timestamp,
                 })
                 .collect();
         }
@@ -632,7 +629,6 @@ impl QuantaCoreApp {
                         let hash_short = hex::encode(res.block.hash())[..16].to_string();
                         let bits = res.block.header.bits;
                         let nonce = res.block.header.nonce;
-                        let timestamp = res.block.header.timestamp;
                         let block_clone = res.block.clone();
 
                         // When connected to a peer, broadcast FIRST before committing locally
@@ -658,7 +654,6 @@ impl QuantaCoreApp {
                                     height,
                                     bits,
                                     nonce,
-                                    timestamp,
                                     hash_short,
                                     hashrate_hps: res.hashrate_hps,
                                     total_issued: chain.total_issued,
@@ -699,7 +694,6 @@ impl QuantaCoreApp {
                     height,
                     bits,
                     nonce,
-                    timestamp,
                     hash_short,
                     hashrate_hps,
                     total_issued,
@@ -719,7 +713,6 @@ impl QuantaCoreApp {
                             bits,
                             nonce,
                             hash_short: hash_short.clone(),
-                            timestamp,
                         },
                     );
                     if self.recent_blocks.len() > 50 {

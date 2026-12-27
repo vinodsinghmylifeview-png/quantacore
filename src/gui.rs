@@ -13,7 +13,8 @@ use quantacore::p2p::{
     broadcast_block, broadcast_tx, run_node, sync_from_peer, verify_any_peer_and_sync,
 };
 use quantacore::params::{
-    format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_P2P_PORT, MAX_SUPPLY,
+    format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_MAINNET_SEEDS,
+    DEFAULT_P2P_PORT, MAX_SUPPLY,
 };
 use quantacore::wallet::Wallet;
 
@@ -123,7 +124,11 @@ impl Default for QuantaCoreApp {
             wallet_path: "./wallet.json".to_string(),
             data_dir: "./data".to_string(),
             password: String::new(),
-            peer_addr: String::new(),
+            peer_addr: DEFAULT_MAINNET_SEEDS
+                .first()
+                .copied()
+                .unwrap_or("")
+                .to_string(),
             node_bind: format!("127.0.0.1:{DEFAULT_P2P_PORT}"),
             node_running: false,
             external_node_detected: false,

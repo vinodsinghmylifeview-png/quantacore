@@ -60,8 +60,8 @@ pub const MAINNET_GENESIS_HASH: &str =
 pub const DEVNET_GENESIS_HASH: &str =
     "775830bdde75e691c14878da2768e19c40623d0312a23be90b8dc9a9b0585970";
 
-/// Default bootstrap seed nodes (populate with verified operator endpoints for public launch).
-pub const DEFAULT_MAINNET_SEEDS: &[&str] = &[];
+/// Default bootstrap seed nodes for the official public QuantaCore mainnet.
+pub const DEFAULT_MAINNET_SEEDS: &[&str] = &["157.20.183.142:9333"];
 pub const DEFAULT_DEVNET_SEEDS: &[&str] = &[];
 
 /// Maximum allowed number of halvings before reward drops to zero.

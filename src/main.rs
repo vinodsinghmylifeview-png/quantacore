@@ -97,6 +97,9 @@ enum Commands {
         /// Local TCP address to listen on.
         #[arg(long, default_value = "127.0.0.1:9333")]
         bind: String,
+        /// Public address advertised to other peers (e.g. `157.20.183.142:9333` when binding `0.0.0.0:9333`).
+        #[arg(long)]
+        advertise: Option<String>,
         /// Initial peer node address(es) to sync from on startup.
         #[arg(long = "peer")]
         peers: Vec<String>,
@@ -563,10 +566,11 @@ fn main() -> Result<()> {
         Commands::Node {
             data_dir,
             bind,
+            advertise,
             peers,
         } => {
             let chain = Blockchain::load(&data_dir, None)?;
-            run_node(chain, &bind, &peers)?;
+            run_node(chain, &bind, &peers, advertise.as_deref())?;
         }
 
         Commands::Peer { action } => match action {

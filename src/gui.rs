@@ -440,7 +440,7 @@ impl QuantaCoreApp {
             "Starting encrypted X25519 + ML-KEM-768 P2P node on {bind}..."
         ));
         std::thread::spawn(move || {
-            let _ = run_node(chain, &bind, &seeds);
+            let _ = run_node(chain, &bind, &seeds, None);
         });
     }
 

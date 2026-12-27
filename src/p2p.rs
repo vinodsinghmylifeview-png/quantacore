@@ -211,6 +211,8 @@ impl NodeState {
     fn add_peer_memory_only(&mut self, addr: &str) -> bool {
         let trimmed = addr.trim();
         if trimmed.is_empty()
+            || trimmed.starts_with("0.0.0.0:")
+            || trimmed.starts_with("[::]:")
             || trimmed == self.self_addr
             || self.peers.len() >= MAX_PEERS
             || self.peers.iter().any(|p| p == trimmed)
@@ -315,7 +317,12 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
         )));
     }
 
-    let peer_work: u128 = peer_status.total_work.parse().unwrap_or(0);
+    let peer_work: u128 = peer_status.total_work.parse().map_err(|_| {
+        P2pError::Rejected(format!(
+            "invalid peer total_work value: '{}'",
+            peer_status.total_work
+        ))
+    })?;
     let local_work = chain.total_work();
     if peer_work <= local_work && peer_status.height <= chain.height() {
         return Ok((0, false));
@@ -791,15 +798,21 @@ pub fn run_node(
     chain: Blockchain,
     bind_addr: &str,
     initial_peers: &[String],
+    advertise_addr: Option<&str>,
 ) -> Result<(), P2pError> {
     let network = chain.network;
-    let state = NodeState::new(chain, bind_addr.to_string(), initial_peers);
+    let public_addr = advertise_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bind_addr)
+        .to_string();
+    let state = NodeState::new(chain, public_addr.clone(), initial_peers);
     let shared = Arc::new(Mutex::new(state));
 
     // Bind first so peers can immediately connect back after Announce.
     let listener = TcpListener::bind(bind_addr)?;
     println!(
-        "QuantaCore P2P node listening on {bind_addr} ({network}, hybrid X25519 + ML-KEM-768, gossip enabled)"
+        "QuantaCore P2P node listening on {bind_addr} (advertising {public_addr}, {network}, hybrid X25519 + ML-KEM-768, gossip enabled)"
     );
 
     // Bootstrap against initial seed peers (announce + discover peers + sync/reorg).

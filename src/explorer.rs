@@ -1,33 +1,112 @@
-//! Lightweight built-in Web Block Explorer (`HTTP/1.1` + JSON API) with zero extra dependencies.
+//! Full-featured built-in Web Block Explorer (`HTTP/1.1` + JSON REST API) with zero extra dependencies.
+//!
+//! Features:
+//! - Top Miners Leaderboard (`/api/miners`)
+//! - Live Estimated Hashrate, Average Block Time & Next Retarget Countdown (`/api/status`)
+//! - Universal Search: `qcr1...` address, TxID, block hash, or block height (`/api/search/<q>`)
+//! - Address Balance + Recent Transaction History (`/api/address/<qcr1...>`)
+//! - Paginated Block Browser (`/api/blocks?limit=25&offset=0`)
+//! - Live P2P Mirror Mode (`--peer 127.0.0.1:9333`) so the Explorer runs alongside `quantacore-node`
+//!   on a VPS with zero `redb` file-lock conflict!
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::chain::Blockchain;
-use crate::crypto::Address;
-use crate::params::{format_qcr, COIN_NAME, COIN_TICKER, MAX_SUPPLY};
+use crate::crypto::{algo_name, Address};
+use crate::p2p::sync_from_peer;
+use crate::params::{format_qcr, Network, COIN_NAME, COIN_TICKER, MAX_SUPPLY, RETARGET_INTERVAL};
+use crate::pow::block_work;
 
 /// Runs the QuantaCore Web Block Explorer server at `bind_addr`.
-pub fn run_explorer(data_dir: &Path, bind_addr: &str) -> std::io::Result<()> {
-    let listener = TcpListener::bind(bind_addr)?;
+///
+/// When `peer_addr` is provided, maintains a dedicated chain mirror in `data_dir` and
+/// automatically syncs new blocks from the peer every 3 seconds (avoids sharing `chain.redb`
+/// locks with a running `quantacore-node`).
+pub fn run_explorer(
+    data_dir: &Path,
+    bind_addr: &str,
+    peer_addr: Option<&str>,
+    network: Network,
+) -> std::io::Result<()> {
     let dir = data_dir.to_path_buf();
+    let mirror: Option<Arc<Mutex<Blockchain>>> = if let Some(peer) = peer_addr {
+        let mut chain = match Blockchain::load(&dir, Some(network)) {
+            Ok(c) => c,
+            Err(_) => Blockchain::init(&dir, network)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
+        };
+        let _ = sync_from_peer(&mut chain, peer);
+        let shared = Arc::new(Mutex::new(chain));
+        let bg = Arc::clone(&shared);
+        let peer_owned = peer.to_string();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(3));
+            if let Ok(mut guard) = bg.lock() {
+                let _ = sync_from_peer(&mut guard, &peer_owned);
+            }
+        });
+        println!("  Sync Peer : {peer} (live mirror mode, {network})");
+        Some(shared)
+    } else {
+        None
+    };
+
+    let listener = TcpListener::bind(bind_addr)?;
     println!("QuantaCore Web Block Explorer listening at http://{bind_addr}");
     println!("  Dashboard : http://{bind_addr}/");
-    println!("  API       : http://{bind_addr}/api/status | /api/blocks | /api/address/<qcr1...>");
+    println!("  API       : /api/status | /api/blocks | /api/block/<h> | /api/miners | /api/address/<qcr1...> | /api/search/<q>");
 
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
             let dir_clone = dir.clone();
+            let mirror_clone = mirror.clone();
             std::thread::spawn(move || {
-                let _ = handle_http(stream, &dir_clone);
+                let _ = handle_http(stream, &dir_clone, mirror_clone);
             });
         }
     }
     Ok(())
 }
 
-fn handle_http(mut stream: TcpStream, data_dir: &PathBuf) -> std::io::Result<()> {
+fn with_chain<F>(
+    data_dir: &Path,
+    mirror: &Option<Arc<Mutex<Blockchain>>>,
+    f: F,
+) -> (u16, &'static str, String)
+where
+    F: FnOnce(&Blockchain) -> (u16, &'static str, String),
+{
+    if let Some(m) = mirror {
+        match m.lock() {
+            Ok(guard) => f(&guard),
+            Err(_) => (
+                500,
+                "application/json",
+                r#"{"error":"explorer state lock error"}"#.to_string(),
+            ),
+        }
+    } else {
+        match Blockchain::load(data_dir, None) {
+            Ok(chain) => f(&chain),
+            Err(e) => (
+                500,
+                "application/json",
+                serde_json::json!({ "error": e.to_string() }).to_string(),
+            ),
+        }
+    }
+}
+
+fn handle_http(
+    mut stream: TcpStream,
+    data_dir: &PathBuf,
+    mirror: Option<Arc<Mutex<Blockchain>>>,
+) -> std::io::Result<()> {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf)?;
     if n == 0 {
@@ -45,15 +124,20 @@ fn handle_http(mut stream: TcpStream, data_dir: &PathBuf) -> std::io::Result<()>
             "image/svg+xml",
             include_str!("../assets/quantacore-logo.svg").to_string(),
         ),
-        "/api/status" => handle_status(data_dir),
-        "/api/blocks" => handle_blocks(data_dir, query),
+        "/api/status" => with_chain(data_dir, &mirror, handle_status),
+        "/api/blocks" => with_chain(data_dir, &mirror, |c| handle_blocks(c, query)),
+        "/api/miners" => with_chain(data_dir, &mirror, handle_miners),
         _ if route.starts_with("/api/block/") => {
             let h_str = &route["/api/block/".len()..];
-            handle_block_detail(data_dir, h_str)
+            with_chain(data_dir, &mirror, |c| handle_block_detail(c, h_str))
         }
         _ if route.starts_with("/api/address/") => {
             let addr_str = &route["/api/address/".len()..];
-            handle_address(data_dir, addr_str)
+            with_chain(data_dir, &mirror, |c| handle_address(c, addr_str))
+        }
+        _ if route.starts_with("/api/search/") => {
+            let q = percent_decode(&route["/api/search/".len()..]);
+            with_chain(data_dir, &mirror, |c| handle_search(c, &q))
         }
         _ => (
             404,
@@ -76,71 +160,191 @@ fn handle_http(mut stream: TcpStream, data_dir: &PathBuf) -> std::io::Result<()>
     stream.flush()
 }
 
-fn handle_status(data_dir: &Path) -> (u16, &'static str, String) {
-    match Blockchain::load(data_dir, None) {
-        Ok(chain) => {
-            let json = serde_json::json!({
-                "coin": COIN_NAME,
-                "ticker": COIN_TICKER,
-                "network": chain.network.name(),
-                "height": chain.height(),
-                "tip_hash": hex::encode(chain.tip().hash()),
-                "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
-                "total_work": chain.total_work().to_string(),
-                "total_issued_qcr": format_qcr(chain.total_issued),
-                "max_supply_qcr": format_qcr(MAX_SUPPLY),
-                "utxo_count": chain.utxos.len(),
-                "mempool_len": chain.mempool.len()
-            });
-            (200, "application/json", json.to_string())
-        }
-        Err(e) => (
-            500,
-            "application/json",
-            serde_json::json!({ "error": e.to_string() }).to_string(),
-        ),
-    }
+fn percent_decode(s: &str) -> String {
+    s.replace("%23", "#").replace("%20", " ").trim().to_string()
 }
 
-fn handle_blocks(data_dir: &Path, query: &str) -> (u16, &'static str, String) {
+fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
+    let tip_h = chain.height();
+    // Estimate average block time & hashrate across the trailing 10 blocks.
+    let window = tip_h.min(RETARGET_INTERVAL);
+    let (avg_secs, est_hps) = if window > 0 {
+        let end_ts = chain.blocks[tip_h as usize].header.timestamp;
+        let start_ts = chain.blocks[(tip_h - window) as usize].header.timestamp;
+        let elapsed = end_ts.saturating_sub(start_ts).max(1) as f64;
+        let avg = elapsed / window as f64;
+        let work_sum: u128 = chain.blocks[((tip_h - window) as usize + 1)..=tip_h as usize]
+            .iter()
+            .fold(0u128, |acc, b| acc.saturating_add(block_work(b.header.bits)));
+        let hps = work_sum as f64 / elapsed;
+        (avg, hps)
+    } else {
+        (0.0, 0.0)
+    };
+    let next_retarget_in = RETARGET_INTERVAL - ((tip_h + 1) % RETARGET_INTERVAL);
+    let next_retarget_in = if next_retarget_in == 0 {
+        RETARGET_INTERVAL
+    } else {
+        next_retarget_in
+    };
+
+    let json = serde_json::json!({
+        "coin": COIN_NAME,
+        "ticker": COIN_TICKER,
+        "network": chain.network.name(),
+        "height": tip_h,
+        "genesis_hash": hex::encode(chain.blocks[0].hash()),
+        "tip_hash": hex::encode(chain.tip().hash()),
+        "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
+        "total_work": chain.total_work().to_string(),
+        "total_issued_qcr": format_qcr(chain.total_issued),
+        "max_supply_qcr": format_qcr(MAX_SUPPLY),
+        "utxo_count": chain.utxos.len(),
+        "mempool_len": chain.mempool.len(),
+        "avg_block_time_secs": format!("{avg_secs:.1}"),
+        "est_hashrate_hps": format!("{est_hps:.1}"),
+        "next_retarget_in": next_retarget_in
+    });
+    (200, "application/json", json.to_string())
+}
+
+fn handle_blocks(chain: &Blockchain, query: &str) -> (u16, &'static str, String) {
     let limit: usize = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("limit="))
         .and_then(|v| v.parse().ok())
-        .unwrap_or(25)
-        .clamp(1, 200);
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let offset: usize = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("offset="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
 
-    match Blockchain::load(data_dir, None) {
-        Ok(chain) => {
-            let blocks: Vec<serde_json::Value> = chain
-                .blocks
+    let total = chain.blocks.len();
+    let blocks: Vec<serde_json::Value> = chain
+        .blocks
+        .iter()
+        .rev()
+        .skip(offset)
+        .take(limit)
+        .map(|b| {
+            let miner = b
+                .transactions
+                .first()
+                .and_then(|t| t.outputs.first())
+                .map(|o| o.address().encode())
+                .unwrap_or_default();
+            serde_json::json!({
+                "height": b.header.height,
+                "hash": hex::encode(b.hash()),
+                "prev_hash": hex::encode(b.header.prev_hash),
+                "bits": format!("0x{:08x}", b.header.bits),
+                "nonce": b.header.nonce,
+                "timestamp": b.header.timestamp,
+                "tx_count": b.transactions.len(),
+                "miner": miner
+            })
+        })
+        .collect();
+    let json = serde_json::json!({
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "blocks": blocks
+    });
+    (200, "application/json", json.to_string())
+}
+
+fn handle_miners(chain: &Blockchain) -> (u16, &'static str, String) {
+    let mut stats: HashMap<String, (u64, u64)> = HashMap::new(); // addr -> (blocks, reward_quanta)
+    let mut total_mined = 0u64;
+
+    // Skip genesis burn block #0 when computing miner leaderboard.
+    for blk in chain.blocks.iter().skip(1) {
+        if let Some(cb) = blk.transactions.first() {
+            if let Some(out) = cb.outputs.first() {
+                let addr = out.address().encode();
+                let entry = stats.entry(addr).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(out.amount);
+                total_mined += 1;
+            }
+        }
+    }
+
+    let mut rows: Vec<(String, u64, u64)> = stats
+        .into_iter()
+        .map(|(a, (cnt, amt))| (a, cnt, amt))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+    let list: Vec<serde_json::Value> = rows
+        .into_iter()
+        .take(25)
+        .map(|(addr, count, reward)| {
+            let share = if total_mined > 0 {
+                (count as f64 / total_mined as f64) * 100.0
+            } else {
+                0.0
+            };
+            serde_json::json!({
+                "address": addr,
+                "blocks": count,
+                "share_pct": format!("{share:.1}"),
+                "total_reward_qcr": format_qcr(reward)
+            })
+        })
+        .collect();
+    (200, "application/json", serde_json::Value::Array(list).to_string())
+}
+
+fn block_to_json(chain: &Blockchain, height: u64) -> Option<serde_json::Value> {
+    let blk = chain.blocks.get(height as usize)?;
+    let confirmations = chain.height().saturating_sub(height) + 1;
+    let txs: Vec<serde_json::Value> = blk
+        .transactions
+        .iter()
+        .map(|tx| {
+            let outputs: Vec<serde_json::Value> = tx
+                .outputs
                 .iter()
-                .rev()
-                .take(limit)
-                .map(|b| {
+                .map(|o| {
                     serde_json::json!({
-                        "height": b.header.height,
-                        "hash": hex::encode(b.hash()),
-                        "prev_hash": hex::encode(b.header.prev_hash),
-                        "bits": format!("0x{:08x}", b.header.bits),
-                        "nonce": b.header.nonce,
-                        "timestamp": b.header.timestamp,
-                        "tx_count": b.transactions.len()
+                        "address": o.address().encode(),
+                        "amount_qcr": format_qcr(o.amount),
+                        "algo": algo_name(o.algo_id)
                     })
                 })
                 .collect();
-            (200, "application/json", serde_json::Value::Array(blocks).to_string())
-        }
-        Err(e) => (
-            500,
-            "application/json",
-            serde_json::json!({ "error": e.to_string() }).to_string(),
-        ),
-    }
+            let algo = tx
+                .inputs
+                .first()
+                .map(|i| algo_name(i.algo_id))
+                .unwrap_or("coinbase");
+            serde_json::json!({
+                "txid": hex::encode(tx.txid()),
+                "is_coinbase": tx.is_coinbase(),
+                "algo": if tx.is_coinbase() { "Coinbase" } else { algo },
+                "outputs": outputs
+            })
+        })
+        .collect();
+    Some(serde_json::json!({
+        "height": blk.header.height,
+        "hash": hex::encode(blk.hash()),
+        "prev_hash": hex::encode(blk.header.prev_hash),
+        "merkle_root": hex::encode(blk.header.merkle_root),
+        "bits": format!("0x{:08x}", blk.header.bits),
+        "nonce": blk.header.nonce,
+        "timestamp": blk.header.timestamp,
+        "confirmations": confirmations,
+        "transactions": txs
+    }))
 }
 
-fn handle_block_detail(data_dir: &Path, h_str: &str) -> (u16, &'static str, String) {
-    let height: u64 = match h_str.trim().parse() {
+fn handle_block_detail(chain: &Blockchain, h_str: &str) -> (u16, &'static str, String) {
+    let height: u64 = match h_str.trim().trim_start_matches('#').parse() {
         Ok(h) => h,
         Err(_) => {
             return (
@@ -150,66 +354,59 @@ fn handle_block_detail(data_dir: &Path, h_str: &str) -> (u16, &'static str, Stri
             )
         }
     };
-    match Blockchain::load(data_dir, None) {
-        Ok(chain) => {
-            let Some(blk) = chain.blocks.get(height as usize) else {
-                return (
-                    404,
-                    "application/json",
-                    r#"{"error":"block not found"}"#.to_string(),
-                );
-            };
-            let confirmations = chain.height().saturating_sub(height) + 1;
-            let txs: Vec<serde_json::Value> = blk
-                .transactions
-                .iter()
-                .map(|tx| {
-                    let outputs: Vec<serde_json::Value> = tx
-                        .outputs
-                        .iter()
-                        .map(|o| {
-                            serde_json::json!({
-                                "address": o.address().encode(),
-                                "amount_qcr": format_qcr(o.amount),
-                                "algo": crate::crypto::algo_name(o.algo_id)
-                            })
-                        })
-                        .collect();
-                    let algo = tx
-                        .inputs
-                        .first()
-                        .map(|i| crate::crypto::algo_name(i.algo_id))
-                        .unwrap_or("coinbase");
-                    serde_json::json!({
-                        "txid": hex::encode(tx.txid()),
-                        "is_coinbase": tx.is_coinbase(),
-                        "algo": if tx.is_coinbase() { "Coinbase" } else { algo },
-                        "outputs": outputs
-                    })
-                })
-                .collect();
-            let json = serde_json::json!({
-                "height": blk.header.height,
-                "hash": hex::encode(blk.hash()),
-                "prev_hash": hex::encode(blk.header.prev_hash),
-                "merkle_root": hex::encode(blk.header.merkle_root),
-                "bits": format!("0x{:08x}", blk.header.bits),
-                "nonce": blk.header.nonce,
-                "timestamp": blk.header.timestamp,
-                "confirmations": confirmations,
-                "transactions": txs
-            });
-            (200, "application/json", json.to_string())
-        }
-        Err(e) => (
-            500,
+    match block_to_json(chain, height) {
+        Some(json) => (200, "application/json", json.to_string()),
+        None => (
+            404,
             "application/json",
-            serde_json::json!({ "error": e.to_string() }).to_string(),
+            r#"{"error":"block not found"}"#.to_string(),
         ),
     }
 }
 
-fn handle_address(data_dir: &Path, addr_str: &str) -> (u16, &'static str, String) {
+fn build_address_json(chain: &Blockchain, addr: &Address) -> serde_json::Value {
+    let bal = chain.balance_of(addr);
+    let mut history = Vec::new();
+    let tip_h = chain.height();
+
+    for blk in chain.blocks.iter().rev() {
+        if history.len() >= 50 {
+            break;
+        }
+        for tx in &blk.transactions {
+            let mut matched_out = 0u64;
+            let mut hit = false;
+            for out in &tx.outputs {
+                if out.algo_id == addr.algo_id && out.recipient_hash == addr.pubkey_hash {
+                    matched_out = matched_out.saturating_add(out.amount);
+                    hit = true;
+                }
+            }
+            if hit {
+                history.push(serde_json::json!({
+                    "height": blk.header.height,
+                    "confirmations": tip_h.saturating_sub(blk.header.height) + 1,
+                    "txid": hex::encode(tx.txid()),
+                    "is_coinbase": tx.is_coinbase(),
+                    "received_qcr": format_qcr(matched_out)
+                }));
+                if history.len() >= 50 {
+                    break;
+                }
+            }
+        }
+    }
+
+    serde_json::json!({
+        "address": addr.encode(),
+        "spendable_qcr": format_qcr(bal.spendable),
+        "immature_qcr": format_qcr(bal.immature),
+        "utxo_count": bal.utxo_count,
+        "history": history
+    })
+}
+
+fn handle_address(chain: &Blockchain, addr_str: &str) -> (u16, &'static str, String) {
     let addr = match Address::decode(addr_str.trim()) {
         Ok(a) => a,
         Err(e) => {
@@ -220,23 +417,89 @@ fn handle_address(data_dir: &Path, addr_str: &str) -> (u16, &'static str, String
             )
         }
     };
-    match Blockchain::load(data_dir, None) {
-        Ok(chain) => {
-            let bal = chain.balance_of(&addr);
-            let json = serde_json::json!({
-                "address": addr.encode(),
-                "spendable_qcr": format_qcr(bal.spendable),
-                "immature_qcr": format_qcr(bal.immature),
-                "utxo_count": bal.utxo_count
-            });
-            (200, "application/json", json.to_string())
-        }
-        Err(e) => (
-            500,
-            "application/json",
-            serde_json::json!({ "error": e.to_string() }).to_string(),
-        ),
+    (
+        200,
+        "application/json",
+        build_address_json(chain, &addr).to_string(),
+    )
+}
+
+fn handle_search(chain: &Blockchain, query: &str) -> (u16, &'static str, String) {
+    let q = query.trim();
+    if q.is_empty() {
+        return (400, "application/json", r#"{"error":"empty query"}"#.to_string());
     }
+    // 1. Address lookup
+    if q.starts_with("qcr1") {
+        if let Ok(addr) = Address::decode(q) {
+            let data = build_address_json(chain, &addr);
+            return (
+                200,
+                "application/json",
+                serde_json::json!({ "type": "address", "data": data }).to_string(),
+            );
+        }
+    }
+    // 2. Block height lookup
+    if let Ok(h) = q.trim_start_matches('#').parse::<u64>() {
+        if let Some(blk) = block_to_json(chain, h) {
+            return (
+                200,
+                "application/json",
+                serde_json::json!({ "type": "block", "data": blk }).to_string(),
+            );
+        }
+    }
+    // 3. Block hash or TxID lookup (64-char hex)
+    if q.len() == 64 {
+        let lower = q.to_lowercase();
+        for blk in chain.blocks.iter().rev() {
+            if hex::encode(blk.hash()) == lower {
+                if let Some(b) = block_to_json(chain, blk.header.height) {
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::json!({ "type": "block", "data": b }).to_string(),
+                    );
+                }
+            }
+            for tx in &blk.transactions {
+                if hex::encode(tx.txid()) == lower {
+                    let confs = chain.height().saturating_sub(blk.header.height) + 1;
+                    let outputs: Vec<serde_json::Value> = tx
+                        .outputs
+                        .iter()
+                        .map(|o| {
+                            serde_json::json!({
+                                "address": o.address().encode(),
+                                "amount_qcr": format_qcr(o.amount)
+                            })
+                        })
+                        .collect();
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::json!({
+                            "type": "tx",
+                            "data": {
+                                "txid": lower,
+                                "height": blk.header.height,
+                                "confirmations": confs,
+                                "is_coinbase": tx.is_coinbase(),
+                                "outputs": outputs
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    (
+        404,
+        "application/json",
+        r#"{"error":"No matching address, block, or TxID found"}"#.to_string(),
+    )
 }
 
 fn render_index_html() -> String {
@@ -250,95 +513,159 @@ fn render_index_html() -> String {
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 24px; }
-  h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 26px; }
-  .sub { color: #8b949e; font-size: 13px; margin-bottom: 20px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
-  .card { background: #141b29; border: 1px solid #243047; border-radius: 10px; padding: 14px; }
-  .k { color: #8b949e; font-size: 12px; margin-bottom: 6px; }
-  .v { font-size: 18px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, monospace; }
-  .search { display: flex; gap: 8px; margin-bottom: 20px; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px; }
+  h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 26px; display: flex; align-items: center; gap: 10px; }
+  .sub { color: #8b949e; font-size: 13px; margin-bottom: 18px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 18px; }
+  .card { background: #141b29; border: 1px solid #243047; border-radius: 10px; padding: 13px; }
+  .k { color: #8b949e; font-size: 11px; margin-bottom: 5px; text-transform: uppercase; letter-spacing: .04em; }
+  .v { font-size: 16px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .search { display: flex; gap: 8px; margin-bottom: 16px; }
   input { flex: 1; background: #141b29; border: 1px solid #243047; color: #e6edf3; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, monospace; }
-  button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer; font-weight: 600; }
+  button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; cursor: pointer; font-weight: 600; }
   button:hover { background: #388bfd; }
-  #addrResult { margin-bottom: 18px; font-family: ui-monospace, monospace; font-size: 13px; }
+  button.sec { background: #212b3d; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
   table { width: 100%; border-collapse: collapse; background: #141b29; border: 1px solid #243047; border-radius: 10px; overflow: hidden; }
-  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #1e2738; font-size: 13px; font-family: ui-monospace, monospace; }
+  th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid #1e2738; font-size: 12px; font-family: ui-monospace, monospace; }
   th { background: #1a2334; color: #8b949e; font-family: system-ui, sans-serif; font-weight: 600; }
   tr:last-child td { border-bottom: 0; }
-  .ok { color: #56d364; }
-  .err { color: #f85149; }
+  .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 12px; color: #8b949e; }
+  .ok { color: #56d364; } .err { color: #f85149; } .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  .section-title { margin: 0 0 8px; font-size: 14px; color: #c9d1d9; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1><img src="/logo.svg" alt="QCR" style="width:32px;height:32px;vertical-align:middle;margin-right:10px;border-radius:7px;" />QuantaCore (QCR) Block Explorer</h1>
-  <div class="sub">Post-Quantum UTXO Ledger &bull; ML-DSA-65 (FIPS 204) &bull; X25519 + ML-KEM-768 &bull; Argon2id PoW &bull; redb</div>
+  <h1><img src="/logo.svg" alt="QCR" style="width:34px;height:34px;border-radius:8px;" />QuantaCore (QCR) Block Explorer</h1>
+  <div class="sub">Post-Quantum UTXO Ledger &bull; ML-DSA-65 (FIPS 204) &bull; SLH-DSA (FIPS 205) &bull; X25519 + ML-KEM-768 &bull; Argon2id PoW</div>
 
   <div class="cards">
     <div class="card"><div class="k">Network</div><div class="v" id="net">-</div></div>
     <div class="card"><div class="k">Height</div><div class="v" id="height">-</div></div>
-    <div class="card"><div class="k">Total Work</div><div class="v" id="work">-</div></div>
-    <div class="card"><div class="k">Mempool Txs</div><div class="v" id="mempool">-</div></div>
-    <div class="card"><div class="k">UTXOs</div><div class="v" id="utxos">-</div></div>
+    <div class="card"><div class="k">Avg Block Time</div><div class="v" id="avgtime">-</div></div>
+    <div class="card"><div class="k">Est. Hashrate</div><div class="v" id="hps">-</div></div>
+    <div class="card"><div class="k">Next Retarget</div><div class="v" id="retarget">-</div></div>
+    <div class="card"><div class="k">Mempool / UTXOs</div><div class="v" id="memutxo">-</div></div>
     <div class="card"><div class="k">Issued Supply</div><div class="v" id="supply">-</div></div>
   </div>
 
   <div class="search">
-    <input id="addrInput" placeholder="Lookup qcr1... address balance" />
-    <button onclick="lookupAddr()">Check Balance</button>
+    <input id="qInput" placeholder="Search qcr1... address, TxID, block hash, or block height (#63)" onkeydown="if(event.key==='Enter')doSearch()" />
+    <button onclick="doSearch()">Search</button>
+    <button class="sec" onclick="clearSearch()">Clear</button>
   </div>
-  <div id="addrResult"></div>
-  <div id="blockDetail" class="card" style="display:none;margin-bottom:18px;"></div>
+  <div id="searchResult" class="card" style="display:none;margin-bottom:16px;"></div>
 
-  <table>
-    <thead><tr><th>Height</th><th>Txs</th><th>Bits</th><th>Nonce</th><th>Timestamp</th><th>Hash (click row for Tx details)</th></tr></thead>
-    <tbody id="blocks"><tr><td colspan="6">Loading blocks...</td></tr></tbody>
-  </table>
+  <div class="grid2">
+    <div>
+      <h3 class="section-title">Blocks (click any row for transaction details)</h3>
+      <table>
+        <thead><tr><th>Height</th><th>Txs</th><th>Bits</th><th>Hash</th></tr></thead>
+        <tbody id="blocks"><tr><td colspan="4">Loading blocks...</td></tr></tbody>
+      </table>
+      <div class="pager">
+        <button class="sec" id="prevBtn" onclick="page(-1)">&larr; Newer</button>
+        <span id="pageInfo">Page 1</span>
+        <button class="sec" id="nextBtn" onclick="page(1)">Older &rarr;</button>
+      </div>
+    </div>
+
+    <div>
+      <h3 class="section-title">Top Miners Leaderboard</h3>
+      <table>
+        <thead><tr><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
+        <tbody id="miners"><tr><td colspan="3">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
 </div>
 <script>
+let offset = 0; const limit = 20; let totalBlocks = 0;
+
+function short(s, n=14) { return s && s.length > n ? s.slice(0, n) + '...' : s; }
+
 async function refresh() {
   try {
-    const [st, blks] = await Promise.all([
+    const [st, blks, mns] = await Promise.all([
       fetch('/api/status').then(r => r.json()),
-      fetch('/api/blocks?limit=25').then(r => r.json())
+      fetch(`/api/blocks?limit=${limit}&offset=${offset}`).then(r => r.json()),
+      fetch('/api/miners').then(r => r.json())
     ]);
     document.getElementById('net').textContent = st.network;
     document.getElementById('height').textContent = st.height;
-    document.getElementById('work').textContent = st.total_work;
-    document.getElementById('mempool').textContent = st.mempool_len;
-    document.getElementById('utxos').textContent = st.utxo_count;
+    document.getElementById('avgtime').textContent = st.avg_block_time_secs + 's';
+    document.getElementById('hps').textContent = st.est_hashrate_hps + ' H/s';
+    document.getElementById('retarget').textContent = st.next_retarget_in + ' blk';
+    document.getElementById('memutxo').textContent = st.mempool_len + ' / ' + st.utxo_count;
     document.getElementById('supply').textContent = st.total_issued_qcr.split('.')[0] + ' QCR';
-    const tbody = document.getElementById('blocks');
-    tbody.innerHTML = blks.map(b =>
-      `<tr style="cursor:pointer" onclick="showBlock(${b.height})"><td>#${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td>${b.nonce}</td><td>${b.timestamp}</td><td>${b.hash.slice(0,24)}...</td></tr>`
+    totalBlocks = blks.total || 0;
+    document.getElementById('blocks').innerHTML = (blks.blocks || []).map(b =>
+      `<tr style="cursor:pointer" onclick="showBlock(${b.height})"><td>#${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td>${short(b.hash, 22)}</td></tr>`
     ).join('');
+    document.getElementById('pageInfo').textContent = `Showing ${offset+1}-${Math.min(offset+limit,totalBlocks)} of ${totalBlocks}`;
+    document.getElementById('prevBtn').disabled = offset <= 0;
+    document.getElementById('nextBtn').disabled = offset + limit >= totalBlocks;
+
+    document.getElementById('miners').innerHTML = mns.length ? mns.map(m =>
+      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${m.address}';doSearch()"><td>${short(m.address, 14)}</td><td>${m.blocks}</td><td>${m.share_pct}%</td></tr>`
+    ).join('') : '<tr><td colspan="3">No mined blocks yet</td></tr>';
   } catch (e) { console.error(e); }
 }
-async function showBlock(h) {
-  const box = document.getElementById('blockDetail');
-  const r = await fetch('/api/block/' + h);
-  const b = await r.json();
-  if (!r.ok) { box.style.display='block'; box.innerHTML=`<span class="err">${b.error}</span>`; return; }
+
+function page(dir) {
+  offset = Math.max(0, offset + dir * limit);
+  refresh();
+}
+function clearSearch() {
+  document.getElementById('qInput').value = '';
+  document.getElementById('searchResult').style.display = 'none';
+}
+
+function renderBlockBox(b) {
   const txHtml = b.transactions.map(t => {
     const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address}`).join('<br/>');
-    return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid #243047;font-family:ui-monospace,monospace;font-size:12px;">
+    return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid #243047;" class="mono">
       <b>${t.is_coinbase ? 'Coinbase Reward' : 'Transfer (' + t.algo + ')'}</b><br/>
       TxID: ${t.txid}<br/>${outs}</div>`;
   }).join('');
-  box.style.display='block';
-  box.innerHTML = `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
-    <span style="font-family:ui-monospace,monospace;font-size:12px;color:#8b949e;">Hash: ${b.hash}</span>${txHtml}`;
+  return `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
+    <span class="mono" style="color:#8b949e;">Hash: ${b.hash} | Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
 }
-async function lookupAddr() {
-  const addr = document.getElementById('addrInput').value.trim();
-  const out = document.getElementById('addrResult');
-  if (!addr) return;
-  const r = await fetch('/api/address/' + encodeURIComponent(addr));
-  const d = await r.json();
-  if (!r.ok) { out.innerHTML = `<span class="err">${d.error}</span>`; return; }
-  out.innerHTML = `<span class="ok">${d.address}</span> &mdash; Spendable: <b>${d.spendable_qcr} QCR</b> | Immature: ${d.immature_qcr} QCR | UTXOs: ${d.utxo_count}`;
+
+async function showBlock(h) {
+  const box = document.getElementById('searchResult');
+  const r = await fetch('/api/block/' + h);
+  const b = await r.json();
+  box.style.display = 'block';
+  box.innerHTML = r.ok ? renderBlockBox(b) : `<span class="err">${b.error}</span>`;
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
+
+async function doSearch() {
+  const q = document.getElementById('qInput').value.trim();
+  const box = document.getElementById('searchResult');
+  if (!q) return;
+  const r = await fetch('/api/search/' + encodeURIComponent(q));
+  const res = await r.json();
+  box.style.display = 'block';
+  if (!r.ok) { box.innerHTML = `<span class="err">${res.error}</span>`; return; }
+  if (res.type === 'block') { box.innerHTML = renderBlockBox(res.data); return; }
+  if (res.type === 'tx') {
+    const t = res.data;
+    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address}`).join('<br/>');
+    box.innerHTML = `<b>${t.is_coinbase ? 'Coinbase Tx' : 'Transfer Tx'}</b> in Block #${t.height} &mdash; <span class="ok">${t.confirmations} confirmation(s)</span><div class="mono" style="margin-top:6px;">TxID: ${t.txid}<br/>${outs}</div>`;
+    return;
+  }
+  const a = res.data;
+  const hist = (a.history || []).slice(0, 12).map(h =>
+    `<div style="margin-top:4px;" class="mono">#${h.height} (${h.confirmations} conf) &bull; ${h.is_coinbase ? 'Mined' : 'Received'} <b>+${h.received_qcr} QCR</b> &bull; ${short(h.txid, 18)}</div>`
+  ).join('');
+  box.innerHTML = `<b class="ok">${a.address}</b><br/><span class="mono">Spendable: <b>${a.spendable_qcr} QCR</b> | Immature: ${a.immature_qcr} QCR | UTXOs: ${a.utxo_count}</span><div style="margin-top:8px;border-top:1px solid #243047;padding-top:6px;"><b>Recent Incoming Activity:</b>${hist || '<div class="mono">No history</div>'}</div>`;
+}
+
 refresh();
 setInterval(refresh, 3000);
 </script>

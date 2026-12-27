@@ -120,12 +120,18 @@ enum Commands {
     },
     /// Run the built-in dark-mode Web Block Explorer & JSON REST API.
     Explorer {
-        /// Blockchain data directory.
+        /// Blockchain data directory (use a separate dir when `--peer` is set alongside a node).
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
         /// HTTP bind address.
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
+        /// Optional P2P peer to live-sync from (e.g. `127.0.0.1:9333` on a VPS running `quantacore node`).
+        #[arg(long)]
+        peer: Option<String>,
+        /// Network used when initializing a fresh mirror data directory with `--peer`.
+        #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
+        network: CliNetwork,
     },
 }
 
@@ -665,8 +671,13 @@ fn main() -> Result<()> {
             println!("Recommended  : initial_bits = 0x{rec_bits:08x} (current mainnet: 0x{:08x})", Network::Mainnet.initial_bits());
         }
 
-        Commands::Explorer { data_dir, bind } => {
-            run_explorer(&data_dir, &bind)?;
+        Commands::Explorer {
+            data_dir,
+            bind,
+            peer,
+            network,
+        } => {
+            run_explorer(&data_dir, &bind, peer.as_deref(), network.into())?;
         }
     }
 

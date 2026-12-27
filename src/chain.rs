@@ -14,7 +14,7 @@ use crate::params::{
     MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TXS, MAX_REORG_DEPTH,
     MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
 };
-use crate::pow::{block_work, hash_meets_target, retarget_bits_for_interval};
+use crate::pow::{block_work, hash_meets_target, retarget_bits_at_height};
 use crate::storage::{self, StorageError, DB_FILE};
 use crate::tx::{OutPoint, Transaction, TxError, TxInput, TxOutput, TX_VERSION};
 use crate::wallet::Wallet;
@@ -337,7 +337,7 @@ impl Blockchain {
         let start_time = self.blocks[start_idx].header.timestamp;
         let end_time = self.blocks[end_idx].header.timestamp;
         let actual_timespan = end_time.saturating_sub(start_time);
-        retarget_bits_for_interval(tip_bits, actual_timespan, intervals, self.network)
+        retarget_bits_at_height(tip_bits, actual_timespan, intervals, next_height, self.network)
     }
 
     /// Builds a candidate block template ready for the CPU miner.

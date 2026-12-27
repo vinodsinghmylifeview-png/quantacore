@@ -6,7 +6,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 
 use crate::crypto::{domain_hash, Hash32};
-use crate::params::{Network, RETARGET_INTERVAL};
+use crate::params::{Network, RETARGET_INTERVAL, RETARGET_V2_HEIGHT};
 
 /// Computes the deterministic Argon2id PoW hash for a serialized block header.
 pub fn pow_hash(header_bytes: &[u8], network: Network) -> Hash32 {
@@ -122,12 +122,14 @@ pub fn block_work(bits: u32) -> u128 {
     }
 }
 
-/// Adjusts difficulty target using `actual_timespan_secs` measured across `intervals` blocks.
-/// Clamps the adjustment to `0.25x..=4x` per retarget and never exceeds `pow_limit_bits`.
-pub fn retarget_bits_for_interval(
+/// Adjusts difficulty target using `actual_timespan_secs` measured across `intervals` blocks
+/// for a specific `next_height`, preserving v1 legacy behavior before `RETARGET_V2_HEIGHT`
+/// and using overflow-free 48-byte intermediate arithmetic at and after `RETARGET_V2_HEIGHT`.
+pub fn retarget_bits_at_height(
     current_bits: u32,
     actual_timespan_secs: u64,
     intervals: u64,
+    next_height: u64,
     network: Network,
 ) -> u32 {
     if intervals == 0 {
@@ -140,7 +142,11 @@ pub fn retarget_bits_for_interval(
     let expected = expected as u128;
 
     let current = bits_to_target(current_bits);
-    let scaled = mul_div_u256(&current, clamped_time, expected);
+    let scaled = if next_height >= RETARGET_V2_HEIGHT {
+        mul_div_u256_v2(&current, clamped_time, expected)
+    } else {
+        mul_div_u256_legacy(&current, clamped_time, expected)
+    };
     let limit = bits_to_target(network.pow_limit_bits());
 
     if scaled > limit || scaled == [0u8; 32] {
@@ -148,6 +154,23 @@ pub fn retarget_bits_for_interval(
     } else {
         target_to_bits(&scaled)
     }
+}
+
+/// Adjusts difficulty target using `actual_timespan_secs` measured across `intervals` blocks
+/// with the overflow-free v2 arithmetic.
+pub fn retarget_bits_for_interval(
+    current_bits: u32,
+    actual_timespan_secs: u64,
+    intervals: u64,
+    network: Network,
+) -> u32 {
+    retarget_bits_at_height(
+        current_bits,
+        actual_timespan_secs,
+        intervals,
+        RETARGET_V2_HEIGHT,
+        network,
+    )
 }
 
 /// Multiplies a 256-bit big-endian integer by `num / den` with clamping to `limit`
@@ -160,9 +183,9 @@ pub fn retarget_bits(
     retarget_bits_for_interval(current_bits, actual_timespan_secs, RETARGET_INTERVAL, network)
 }
 
-/// Computes `floor(a * num / den)` on a 256-bit big-endian integer, saturating at `u256::MAX`.
-fn mul_div_u256(a: &[u8; 32], num: u128, den: u128) -> [u8; 32] {
-    // Multiply big-endian bytes by `num` using 64-bit limbs.
+/// Legacy v1 `floor(a * num / den)` using a 32-byte intermediate buffer.
+/// Preserved solely so historical mainnet blocks `< RETARGET_V2_HEIGHT` stay valid.
+fn mul_div_u256_legacy(a: &[u8; 32], num: u128, den: u128) -> [u8; 32] {
     let mut prod = [0u128; 32];
     let mut carry = 0u128;
     for i in (0..32).rev() {
@@ -173,7 +196,6 @@ fn mul_div_u256(a: &[u8; 32], num: u128, den: u128) -> [u8; 32] {
     if carry > 0 {
         return [0xff; 32];
     }
-    // Divide by `den` from most-significant byte to least-significant byte.
     let mut out = [0u8; 32];
     let mut rem = 0u128;
     for i in 0..32 {
@@ -181,6 +203,39 @@ fn mul_div_u256(a: &[u8; 32], num: u128, den: u128) -> [u8; 32] {
         out[i] = (cur / den) as u8;
         rem = cur % den;
     }
+    out
+}
+
+/// Overflow-free v2 `floor(a * num / den)` using a 48-byte intermediate product buffer
+/// so `a * num` never overflows before dividing by `den`.
+fn mul_div_u256_v2(a: &[u8; 32], num: u128, den: u128) -> [u8; 32] {
+    let mut prod = [0u8; 48];
+    let mut carry = 0u128;
+    for i in (0..32).rev() {
+        let v = (a[i] as u128) * num + carry;
+        prod[i + 16] = (v & 0xff) as u8;
+        carry = v >> 8;
+    }
+    let mut idx = 16usize;
+    while carry > 0 && idx > 0 {
+        idx -= 1;
+        prod[idx] = (carry & 0xff) as u8;
+        carry >>= 8;
+    }
+
+    let mut q = [0u8; 48];
+    let mut rem = 0u128;
+    for i in 0..48 {
+        let cur = (rem << 8) | (prod[i] as u128);
+        q[i] = (cur / den) as u8;
+        rem = cur % den;
+    }
+    // If quotient exceeds 256 bits, saturate at u256::MAX.
+    if q[..16].iter().any(|&b| b != 0) {
+        return [0xff; 32];
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&q[16..48]);
     out
 }
 
@@ -232,6 +287,20 @@ mod tests {
         let slow = retarget_bits(base, u64::MAX, Network::Mainnet);
         assert!(bits_to_target(slow) <= bits_to_target(Network::Mainnet.pow_limit_bits()));
         assert!(bits_to_target(slow) >= bits_to_target(base));
+    }
+
+    #[test]
+    fn v2_retarget_escapes_pow_limit_floor_without_overflow() {
+        let floor = Network::Mainnet.pow_limit_bits(); // 0x1fffffff
+        // Under v2 (height >= RETARGET_V2_HEIGHT), fast blocks (411s < 600s) MUST tighten difficulty.
+        let tightened = retarget_bits_at_height(floor, 411, 10, RETARGET_V2_HEIGHT, Network::Mainnet);
+        assert!(
+            bits_to_target(tightened) < bits_to_target(floor),
+            "v2 retarget failed to leave pow_limit floor: got 0x{tightened:08x}"
+        );
+        // Legacy v1 (height < RETARGET_V2_HEIGHT) stays untouched for historical block #290 compatibility.
+        let legacy = retarget_bits_at_height(floor, 411, 10, 290, Network::Mainnet);
+        assert_eq!(legacy, floor);
     }
 
     #[test]

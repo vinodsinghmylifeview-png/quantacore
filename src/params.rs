@@ -31,6 +31,10 @@ pub const HALVING_INTERVAL: u64 = 2_000_000;
 
 /// Retarget difficulty every N blocks.
 pub const RETARGET_INTERVAL: u64 = 10;
+/// Activation height for `mul_div_u256` v2 (48-byte intermediate product buffer),
+/// fixing the overflow that could trap difficulty at `pow_limit_bits` (`0x1fffffff`).
+/// Blocks below this height keep the original v1 calculation so history remains valid.
+pub const RETARGET_V2_HEIGHT: u64 = 350;
 
 /// Maximum serialized transaction size (bytes) to protect nodes from DoS.
 /// Set to 2 MiB to accommodate multi-input post-quantum ML-DSA-65 transactions

@@ -181,12 +181,9 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
     } else {
         (0.0, 0.0)
     };
-    let next_retarget_in = RETARGET_INTERVAL - ((tip_h + 1) % RETARGET_INTERVAL);
-    let next_retarget_in = if next_retarget_in == 0 {
-        RETARGET_INTERVAL
-    } else {
-        next_retarget_in
-    };
+    let next_h = tip_h + 1;
+    let rem = next_h % RETARGET_INTERVAL;
+    let next_retarget_in = if rem == 0 { 1 } else { RETARGET_INTERVAL - rem + 1 };
 
     let json = serde_json::json!({
         "coin": COIN_NAME,

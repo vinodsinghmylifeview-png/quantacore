@@ -10,10 +10,11 @@ use thiserror::Error;
 use crate::block::{Block, BlockHeader, BLOCK_VERSION};
 use crate::crypto::{Address, Hash32};
 use crate::params::{
-    block_reward, Network, MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES,
-    MAX_MEMPOOL_TXS, MAX_REORG_DEPTH, MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
+    block_reward, Network, DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, MAX_BLOCK_TXS,
+    MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TXS, MAX_REORG_DEPTH, MAX_SUPPLY,
+    MIN_RELAY_FEE, RETARGET_INTERVAL,
 };
-use crate::pow::{block_work, hash_meets_target, retarget_bits};
+use crate::pow::{block_work, hash_meets_target, retarget_bits_for_interval};
 use crate::storage::{self, StorageError, DB_FILE};
 use crate::tx::{OutPoint, Transaction, TxError, TxInput, TxOutput, TX_VERSION};
 use crate::wallet::Wallet;
@@ -318,17 +319,23 @@ impl Blockchain {
     }
 
     /// Computes the required compact difficulty `bits` for the next block.
+    ///
+    /// Uses exact interval accounting (no off-by-one bias):
+    /// - At `height 10`: measures `blocks[0]..=blocks[9]` (`9` intervals, expected `540s`).
+    /// - At `height 20, 30, ...`: measures `blocks[h-11]..=blocks[h-1]` (`10` intervals, expected `600s`).
     pub fn next_bits(&self) -> u32 {
         let next_height = self.height() + 1;
         let tip_bits = self.tip().header.bits;
         if next_height % RETARGET_INTERVAL != 0 || next_height < RETARGET_INTERVAL {
             return tip_bits;
         }
-        let start_idx = (next_height - RETARGET_INTERVAL) as usize;
+        let end_idx = (next_height - 1) as usize;
+        let start_idx = next_height.saturating_sub(RETARGET_INTERVAL + 1) as usize;
+        let intervals = (end_idx - start_idx) as u64;
         let start_time = self.blocks[start_idx].header.timestamp;
-        let end_time = self.tip().header.timestamp;
+        let end_time = self.blocks[end_idx].header.timestamp;
         let actual_timespan = end_time.saturating_sub(start_time);
-        retarget_bits(tip_bits, actual_timespan, self.network)
+        retarget_bits_for_interval(tip_bits, actual_timespan, intervals, self.network)
     }
 
     /// Builds a candidate block template ready for the CPU miner.
@@ -565,6 +572,13 @@ impl Blockchain {
     }
 
     fn apply_genesis(&mut self, genesis: Block) -> Result<(), ChainError> {
+        let expected_genesis_hex = match self.network {
+            Network::Mainnet => MAINNET_GENESIS_HASH,
+            Network::Devnet => DEVNET_GENESIS_HASH,
+        };
+        if hex::encode(genesis.hash()) != expected_genesis_hex {
+            return Err(ChainError::BadGenesis);
+        }
         let expected = Block::genesis(self.network);
         if genesis.header != expected.header || genesis.transactions != expected.transactions {
             return Err(ChainError::BadGenesis);

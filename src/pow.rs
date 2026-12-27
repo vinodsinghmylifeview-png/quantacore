@@ -122,13 +122,18 @@ pub fn block_work(bits: u32) -> u128 {
     }
 }
 
-/// Multiplies a 256-bit big-endian integer by `num / den` with clamping to `limit`.
-pub fn retarget_bits(
+/// Adjusts difficulty target using `actual_timespan_secs` measured across `intervals` blocks.
+/// Clamps the adjustment to `0.25x..=4x` per retarget and never exceeds `pow_limit_bits`.
+pub fn retarget_bits_for_interval(
     current_bits: u32,
     actual_timespan_secs: u64,
+    intervals: u64,
     network: Network,
 ) -> u32 {
-    let expected = network.target_block_time_secs() * RETARGET_INTERVAL;
+    if intervals == 0 {
+        return current_bits;
+    }
+    let expected = network.target_block_time_secs() * intervals;
     let min_time = expected / 4;
     let max_time = expected * 4;
     let clamped_time = actual_timespan_secs.clamp(min_time, max_time) as u128;
@@ -143,6 +148,16 @@ pub fn retarget_bits(
     } else {
         target_to_bits(&scaled)
     }
+}
+
+/// Multiplies a 256-bit big-endian integer by `num / den` with clamping to `limit`
+/// over the standard `RETARGET_INTERVAL` window.
+pub fn retarget_bits(
+    current_bits: u32,
+    actual_timespan_secs: u64,
+    network: Network,
+) -> u32 {
+    retarget_bits_for_interval(current_bits, actual_timespan_secs, RETARGET_INTERVAL, network)
 }
 
 /// Computes `floor(a * num / den)` on a 256-bit big-endian integer, saturating at `u256::MAX`.
@@ -224,7 +239,8 @@ mod tests {
         let mut bits = Network::Mainnet.initial_bits();
         let target_time = Network::Mainnet.target_block_time_secs() as f64;
         let mut base_hashrate = 30.0_f64; // normal 4-thread Windows CPU
-        let mut window_time = 0.0_f64;
+        let mut timestamps: Vec<u64> = Vec::with_capacity(10_001);
+        timestamps.push(0); // genesis timestamp
         let mut steady_sum = 0.0_f64;
         let mut steady_count = 0u64;
 
@@ -238,7 +254,8 @@ mod tests {
 
             let expected_hashes = block_work(bits) as f64;
             let block_secs = (expected_hashes / base_hashrate).max(1.0);
-            window_time += block_secs;
+            let next_ts = timestamps.last().copied().unwrap_or(0) + block_secs.round() as u64;
+            timestamps.push(next_ts);
 
             // Measure steady-state block times well after each shock.
             if (4_000..5_000).contains(&height) || (8_000..9_000).contains(&height) {
@@ -246,16 +263,21 @@ mod tests {
                 steady_count += 1;
             }
 
-            if height % RETARGET_INTERVAL == 0 {
-                bits = retarget_bits(bits, window_time.round() as u64, Network::Mainnet);
-                window_time = 0.0;
+            // Mirror exact `Blockchain::next_bits()` window & interval logic.
+            let next_height = height + 1;
+            if next_height % RETARGET_INTERVAL == 0 && next_height >= RETARGET_INTERVAL {
+                let end_idx = (next_height - 1) as usize;
+                let start_idx = next_height.saturating_sub(RETARGET_INTERVAL + 1) as usize;
+                let intervals = (end_idx - start_idx) as u64;
+                let actual_timespan = timestamps[end_idx].saturating_sub(timestamps[start_idx]);
+                bits = retarget_bits_for_interval(bits, actual_timespan, intervals, Network::Mainnet);
             }
         }
 
         let avg_steady = steady_sum / steady_count as f64;
-        // Must converge near the 60s target after both 10x surge and 10x drop.
+        // Must converge tightly around the exact 60s target (not biased to 66.7s).
         assert!(
-            avg_steady > target_time * 0.7 && avg_steady < target_time * 1.3,
+            avg_steady > target_time * 0.85 && avg_steady < target_time * 1.15,
             "expected steady avg block time near 60s, got {avg_steady:.2}s"
         );
     }

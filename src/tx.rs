@@ -29,9 +29,11 @@ pub enum TxError {
     TooLarge(usize),
     #[error("duplicate input outpoint in transaction")]
     DuplicateInput,
+    #[error("unsupported transaction version: {0}")]
+    UnsupportedVersion(u16),
     #[error("input {0} signature count mismatch")]
     MissingSignature(usize),
-    #[error("input {0} failed ML-DSA-65 signature verification")]
+    #[error("input {0} failed post-quantum signature verification")]
     InvalidSignature(usize),
     #[error("input {0} public key does not match referenced UTXO address")]
     PubKeyMismatch(usize),
@@ -195,6 +197,9 @@ impl Transaction {
 
     /// Performs context-free structural validation of the transaction.
     pub fn validate_basic(&self) -> Result<(), TxError> {
+        if self.version != TX_VERSION {
+            return Err(TxError::UnsupportedVersion(self.version));
+        }
         let size = self.serialized_size();
         if size > MAX_TX_BYTES {
             return Err(TxError::TooLarge(size));

@@ -10,9 +10,9 @@ use thiserror::Error;
 use crate::block::{Block, BlockHeader, BLOCK_VERSION};
 use crate::crypto::{Address, Hash32};
 use crate::params::{
-    block_reward, Network, DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, MAX_BLOCK_TXS,
-    MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TXS, MAX_REORG_DEPTH, MAX_SUPPLY,
-    MIN_RELAY_FEE, RETARGET_INTERVAL,
+    block_reward, Network, DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, MAX_BLOCK_BYTES,
+    MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TXS, MAX_REORG_DEPTH,
+    MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
 };
 use crate::pow::{block_work, hash_meets_target, retarget_bits_for_interval};
 use crate::storage::{self, StorageError, DB_FILE};
@@ -54,6 +54,8 @@ pub enum ChainError {
     EmptyBlock,
     #[error("block exceeds max transaction count ({MAX_BLOCK_TXS})")]
     TooManyTransactions,
+    #[error("block exceeds max byte size ({got} > {MAX_BLOCK_BYTES} bytes)")]
+    BlockTooLarge { got: usize },
     #[error("first transaction in block must be coinbase")]
     MissingCoinbase,
     #[error("multiple coinbase transactions in block")]
@@ -342,12 +344,18 @@ impl Blockchain {
     pub fn create_block_template(&self, miner_addr: Address) -> Block {
         let next_height = self.height() + 1;
         let mut selected_txs = Vec::new();
+        let mut selected_bytes = 0usize;
         let mut total_fees = 0u64;
         let mut used_outpoints: HashSet<OutPoint> = HashSet::new();
 
         for tx in &self.mempool {
             if selected_txs.len() + 1 >= MAX_BLOCK_TXS {
                 break;
+            }
+            let tx_bytes = tx.serialized_size();
+            // Reserve ~4 KiB headroom for the coinbase transaction.
+            if selected_bytes.saturating_add(tx_bytes).saturating_add(4096) > MAX_BLOCK_BYTES {
+                continue;
             }
             if tx.inputs.iter().any(|i| used_outpoints.contains(&i.prevout)) {
                 continue;
@@ -356,6 +364,7 @@ impl Blockchain {
                 for inp in &tx.inputs {
                     used_outpoints.insert(inp.prevout);
                 }
+                selected_bytes = selected_bytes.saturating_add(tx_bytes);
                 total_fees = total_fees.saturating_add(fee);
                 selected_txs.push(tx.clone());
             }
@@ -661,6 +670,10 @@ impl Blockchain {
         }
         if block.transactions.len() > MAX_BLOCK_TXS {
             return Err(ChainError::TooManyTransactions);
+        }
+        let block_bytes: usize = block.transactions.iter().map(|t| t.serialized_size()).sum();
+        if block_bytes > MAX_BLOCK_BYTES {
+            return Err(ChainError::BlockTooLarge { got: block_bytes });
         }
         let computed_merkle = Block::compute_merkle_root(&block.transactions);
         if block.header.merkle_root != computed_merkle {

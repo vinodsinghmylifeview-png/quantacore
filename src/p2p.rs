@@ -210,9 +210,12 @@ impl NodeState {
 
     fn add_peer_memory_only(&mut self, addr: &str) -> bool {
         let trimmed = addr.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("0.0.0.0:")
-            || trimmed.starts_with("[::]:")
+        // Reject malformed addresses, wildcard binds, self, and duplicates to prevent table pollution.
+        let Ok(sock_addr) = trimmed.parse::<std::net::SocketAddr>() else {
+            return false;
+        };
+        if sock_addr.port() == 0
+            || sock_addr.ip().is_unspecified()
             || trimmed == self.self_addr
             || self.peers.len() >= MAX_PEERS
             || self.peers.iter().any(|p| p == trimmed)

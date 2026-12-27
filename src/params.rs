@@ -39,6 +39,10 @@ pub const RETARGET_INTERVAL: u64 = 10;
 pub const MAX_TX_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of transactions per block (including coinbase).
 pub const MAX_BLOCK_TXS: usize = 500;
+/// Maximum serialized byte size of all transactions in a single block (2.5 MiB).
+/// Ensures even worst-case `SLH-DSA` blocks stay comfortably below the 8 MiB P2P frame limit
+/// (including JSON/hex transport overhead).
+pub const MAX_BLOCK_BYTES: usize = 2_500 * 1024;
 /// Anti-spam mempool limits.
 pub const MAX_MEMPOOL_TXS: usize = 1_000;
 pub const MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB

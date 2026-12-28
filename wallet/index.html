@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#0b0f17" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>QuantaCore (QCR) Mobile Wallet</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg" />
+<link rel="apple-touch-icon" href="/logo.svg" />
+<link rel="manifest" href="/wallet/manifest.webmanifest" />
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; padding-bottom: 72px; }
+  .wrap { max-width: 480px; margin: 0 auto; padding: 16px; }
+  .hdr { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .hdr img { width: 32px; height: 32px; border-radius: 8px; }
+  .hdr h1 { margin: 0; font-size: 19px; color: #5ad2ff; }
+  .hdr .sub { font-size: 11px; color: #8b949e; }
+  .card { background: #141b29; border: 1px solid #243047; border-radius: 14px; padding: 15px; margin-bottom: 12px; }
+  .k { color: #8b949e; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
+  .big { font-size: 26px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .mono { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; word-break: break-all; }
+  label { display: block; font-size: 12px; color: #8b949e; margin: 10px 0 4px; }
+  input, textarea, select {
+    width: 100%; background: #0e1420; border: 1px solid #2a3954; color: #e6edf3;
+    border-radius: 10px; padding: 11px 12px; font-size: 14px; font-family: inherit;
+  }
+  textarea { font-family: ui-monospace, monospace; font-size: 12px; resize: vertical; }
+  button {
+    width: 100%; background: #1f6feb; color: #fff; border: 0; border-radius: 10px;
+    padding: 12px 14px; font-size: 14px; font-weight: 600; cursor: pointer; margin-top: 10px;
+  }
+  button:hover { background: #388bfd; }
+  button.sec { background: #212b3d; border: 1px solid #303d55; }
+  button.danger { background: #7a2326; }
+  button.small { width: auto; padding: 7px 12px; font-size: 12px; margin-top: 0; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .ok { color: #56d364; } .err { color: #f85149; } .warn { color: #e3b341; }
+  .msg { margin-top: 10px; padding: 10px; border-radius: 10px; font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; background: #0e1420; border: 1px solid #243047; }
+  .hist-item { padding: 9px 0; border-bottom: 1px solid #1e2738; display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+  .hist-item:last-child { border-bottom: 0; }
+  .nav {
+    position: fixed; bottom: 0; left: 0; right: 0; background: #0f1522; border-top: 1px solid #243047;
+    display: flex; justify-content: center; gap: 4px; padding: 8px;
+  }
+  .nav button { max-width: 115px; margin: 0; padding: 9px 6px; font-size: 12px; background: transparent; color: #8b949e; border-radius: 8px; }
+  .nav button.active { background: #1c283e; color: #5ad2ff; }
+  .seed-box { background: #1b1708; border: 1px solid #6b5312; color: #f5d77f; padding: 12px; border-radius: 10px; font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.6; }
+  .hidden { display: none !important; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #1d2a40; color: #5ad2ff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <img src="/logo.svg" alt="QCR" />
+    <div style="flex:1;">
+      <h1>QuantaCore Wallet</h1>
+      <div class="sub">Non-Custodial &bull; Post-Quantum Keys Stay on Your Phone</div>
+    </div>
+    <a href="/" style="color:#8b949e;font-size:12px;text-decoration:none;">Explorer</a>
+  </div>
+
+  <div id="wasmStatus" class="msg warn">Loading post-quantum WebAssembly engine...</div>
+
+  <!-- SETUP / NO WALLET -->
+  <div id="viewSetup" class="hidden">
+    <div class="card">
+      <div class="k">Create New Wallet (24-Word Seed)</div>
+      <label>Post-Quantum Algorithm</label>
+      <select id="newAlgo">
+        <option value="1">ML-DSA-65 (FIPS 204 — Recommended)</option>
+        <option value="2">SLH-DSA-SHAKE-128f (FIPS 205 Backup)</option>
+      </select>
+      <label>Wallet Password (encrypts key on this phone)</label>
+      <input id="newPass" type="password" placeholder="Choose a strong password" />
+      <button onclick="doCreate()">Create New Wallet</button>
+    </div>
+
+    <div class="card">
+      <div class="k">Restore from 24-Word Seed</div>
+      <label>Algorithm</label>
+      <select id="resAlgo">
+        <option value="1">ML-DSA-65 (FIPS 204)</option>
+        <option value="2">SLH-DSA-SHAKE-128f (FIPS 205)</option>
+      </select>
+      <label>24-Word BIP-39 Recovery Phrase</label>
+      <textarea id="resPhrase" rows="3" placeholder="word1 word2 ... word24"></textarea>
+      <label>New Local Password</label>
+      <input id="resPass" type="password" placeholder="Choose a strong password" />
+      <button class="sec" onclick="doRestore()">Restore Wallet</button>
+    </div>
+
+    <div class="card">
+      <div class="k">Import Desktop wallet.json</div>
+      <label>Choose encrypted wallet.json</label>
+      <input id="importFile" type="file" accept=".json,application/json" onchange="doImportFile(event)" />
+    </div>
+    <div id="setupMsg" class="msg hidden"></div>
+  </div>
+
+  <!-- SEED BACKUP CONFIRM -->
+  <div id="viewSeed" class="hidden">
+    <div class="card">
+      <div class="k">Save Your 24-Word Recovery Phrase Offline</div>
+      <p style="font-size:12px;color:#8b949e;margin:6px 0 10px;">This phrase is the ONLY way to recover your coins if you lose your phone. Never share it with anyone.</p>
+      <div id="seedWords" class="seed-box"></div>
+      <div class="row" style="margin-top:10px;">
+        <button class="sec" onclick="copyText(currentMnemonic, 'seedMsg', '24-word phrase copied!')">Copy Seed</button>
+        <button onclick="finishSeedBackup()">I Saved It &rarr;</button>
+      </div>
+      <div id="seedMsg" class="msg hidden"></div>
+    </div>
+  </div>
+
+  <!-- UNLOCK -->
+  <div id="viewUnlock" class="hidden">
+    <div class="card">
+      <div class="k">Wallet Locked</div>
+      <div id="lockedAddr" class="mono" style="margin:6px 0 10px;color:#5ad2ff;"></div>
+      <label>Password</label>
+      <input id="unlockPass" type="password" placeholder="Enter wallet password" onkeydown="if(event.key==='Enter')doUnlock()" />
+      <button onclick="doUnlock()">Unlock Wallet</button>
+      <button class="sec" onclick="showSetupFromUnlock()">Use Different / Restore Wallet</button>
+      <div id="unlockMsg" class="msg hidden"></div>
+    </div>
+  </div>
+
+  <!-- MAIN APP TABS -->
+  <div id="viewApp" class="hidden">
+    <!-- HOME TAB -->
+    <div id="tabHome">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div class="k">Spendable Balance</div>
+          <span id="netBadge" class="pill">mainnet</span>
+        </div>
+        <div class="big"><span id="balSpend">0.00000000</span> <span style="font-size:14px;color:#5ad2ff;">QCR</span></div>
+        <div style="font-size:12px;color:#8b949e;margin-top:6px;">
+          Immature: <span id="balImm">0.00000000</span> QCR &bull; Height: #<span id="chainH">0</span>
+        </div>
+        <div class="row" style="margin-top:12px;">
+          <button style="margin:0;" onclick="switchTab('send')">Send</button>
+          <button class="sec" style="margin:0;" onclick="switchTab('receive')">Receive</button>
+          <button class="sec small" onclick="refreshBalance()">Refresh</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="k">Recent Activity</div>
+        <div id="histList" style="font-size:12px;color:#8b949e;">No activity yet.</div>
+      </div>
+    </div>
+
+    <!-- SEND TAB -->
+    <div id="tabSend" class="hidden">
+      <div class="card">
+        <div class="k">Send QCR (Signed Locally on Device)</div>
+        <label>Recipient Address (qcr1...)</label>
+        <input id="sendTo" placeholder="qcr1..." />
+        <label>Amount (QCR)</label>
+        <input id="sendAmt" type="number" step="any" placeholder="10" />
+        <label>Network Fee (QCR)</label>
+        <input id="sendFee" type="number" step="any" value="0.01" />
+        <button id="sendBtn" onclick="doSend()">Sign &amp; Send QCR</button>
+        <div id="sendMsg" class="msg hidden"></div>
+      </div>
+    </div>
+
+    <!-- RECEIVE TAB -->
+    <div id="tabReceive" class="hidden">
+      <div class="card">
+        <div class="k">Your QuantaCore Address</div>
+        <div id="recvAddr" class="mono" style="margin:10px 0;padding:12px;background:#0e1420;border:1px solid #243047;border-radius:10px;color:#5ad2ff;"></div>
+        <button onclick="copyText(walletState.address, 'recvMsg', 'Address copied!')">Copy Address</button>
+        <div id="recvMsg" class="msg hidden"></div>
+      </div>
+    </div>
+
+    <!-- SETTINGS TAB -->
+    <div id="tabSettings" class="hidden">
+      <div class="card">
+        <div class="k">Wallet Security &amp; Backup</div>
+        <div id="algoInfo" style="font-size:12px;color:#8b949e;margin-bottom:8px;"></div>
+        <button class="sec" onclick="exportKeystore()">Export Encrypted wallet.json</button>
+        <button class="sec" onclick="lockWallet()">Lock Wallet</button>
+        <button class="danger" onclick="wipeWallet()">Remove Wallet from This Phone</button>
+        <div id="setMsg" class="msg hidden"></div>
+      </div>
+      <div class="card">
+        <div class="k">Install on Phone Home Screen</div>
+        <div style="font-size:12px;color:#8b949e;line-height:1.5;">
+          <b>Android (Chrome):</b> Menu (&vellip;) &rarr; <b>Add to Home screen</b> / <b>Install app</b><br/>
+          <b>iPhone (Safari):</b> Share &rarr; <b>Add to Home Screen</b>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="bottomNav" class="nav hidden">
+  <button id="navHome" class="active" onclick="switchTab('home')">Wallet</button>
+  <button id="navSend" onclick="switchTab('send')">Send</button>
+  <button id="navReceive" onclick="switchTab('receive')">Receive</button>
+  <button id="navSettings" onclick="switchTab('settings')">Settings</button>
+</div>
+
+<script type="module">
+import init, {
+  create_wallet,
+  restore_wallet,
+  encrypt_wallet_json,
+  decrypt_wallet_json,
+  sign_transaction
+} from '/wallet/pkg/quantacore_wasm.js';
+
+const STORAGE_KEY = 'qcr_encrypted_wallet_v1';
+window.walletState = null; // { address, algo_id, algo_name, wallet_json }
+window.currentMnemonic = '';
+let cachedUtxos = [];
+
+function showMsg(id, text, cls = '') {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = 'msg ' + cls;
+  el.classList.remove('hidden');
+}
+
+function hideAllViews() {
+  for (const id of ['viewSetup', 'viewSeed', 'viewUnlock', 'viewApp', 'bottomNav']) {
+    document.getElementById(id).classList.add('hidden');
+  }
+}
+
+window.copyText = async function(text, msgId, okText) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showMsg(msgId, okText, 'ok');
+  } catch {
+    showMsg(msgId, 'Copy manually:\n' + text, 'warn');
+  }
+};
+
+window.switchTab = function(tab) {
+  for (const t of ['home', 'send', 'receive', 'settings']) {
+    const cap = t[0].toUpperCase() + t.slice(1);
+    document.getElementById('tab' + cap).classList.toggle('hidden', t !== tab);
+    document.getElementById('nav' + cap).classList.toggle('active', t === tab);
+  }
+  if (tab === 'home') refreshBalance();
+};
+
+function enterUnlocked(state) {
+  window.walletState = state;
+  document.getElementById('recvAddr').textContent = state.address;
+  document.getElementById('algoInfo').textContent = 'Algorithm: ' + state.algo_name;
+  hideAllViews();
+  document.getElementById('viewApp').classList.remove('hidden');
+  document.getElementById('bottomNav').classList.remove('hidden');
+  window.switchTab('home');
+}
+
+window.doCreate = function() {
+  const algo = parseInt(document.getElementById('newAlgo').value, 10);
+  const pass = document.getElementById('newPass').value;
+  if (!pass) { showMsg('setupMsg', 'Please enter a password first.', 'err'); return; }
+  try {
+    const res = JSON.parse(create_wallet(algo));
+    const enc = encrypt_wallet_json(res.wallet_json, pass);
+    localStorage.setItem(STORAGE_KEY, enc);
+    window.walletState = res;
+    window.currentMnemonic = res.mnemonic;
+    document.getElementById('seedWords').textContent = res.mnemonic;
+    hideAllViews();
+    document.getElementById('viewSeed').classList.remove('hidden');
+  } catch (e) {
+    showMsg('setupMsg', String(e), 'err');
+  }
+};
+
+window.finishSeedBackup = function() {
+  window.currentMnemonic = '';
+  enterUnlocked(window.walletState);
+};
+
+window.doRestore = function() {
+  const algo = parseInt(document.getElementById('resAlgo').value, 10);
+  const phrase = document.getElementById('resPhrase').value.trim();
+  const pass = document.getElementById('resPass').value;
+  if (!phrase || !pass) { showMsg('setupMsg', 'Enter both 24-word phrase and password.', 'err'); return; }
+  try {
+    const res = JSON.parse(restore_wallet(algo, phrase));
+    const enc = encrypt_wallet_json(res.wallet_json, pass);
+    localStorage.setItem(STORAGE_KEY, enc);
+    enterUnlocked(res);
+  } catch (e) {
+    showMsg('setupMsg', String(e), 'err');
+  }
+};
+
+window.doImportFile = async function(ev) {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    if (!parsed.address || !parsed.ciphertext_hex) throw new Error('Not a valid QuantaCore wallet.json');
+    localStorage.setItem(STORAGE_KEY, text);
+    document.getElementById('lockedAddr').textContent = parsed.address;
+    hideAllViews();
+    document.getElementById('viewUnlock').classList.remove('hidden');
+    showMsg('unlockMsg', 'Imported wallet.json! Enter your password to unlock.', 'ok');
+  } catch (e) {
+    showMsg('setupMsg', 'Import failed: ' + e.message, 'err');
+  }
+};
+
+window.doUnlock = function() {
+  const enc = localStorage.getItem(STORAGE_KEY);
+  const pass = document.getElementById('unlockPass').value;
+  if (!enc || !pass) { showMsg('unlockMsg', 'Enter your wallet password.', 'err'); return; }
+  try {
+    showMsg('unlockMsg', 'Decrypting wallet locally (Argon2id)...', 'warn');
+    setTimeout(() => {
+      try {
+        const res = JSON.parse(decrypt_wallet_json(enc, pass));
+        document.getElementById('unlockPass').value = '';
+        enterUnlocked(res);
+      } catch (e) {
+        showMsg('unlockMsg', String(e), 'err');
+      }
+    }, 30);
+  } catch (e) {
+    showMsg('unlockMsg', String(e), 'err');
+  }
+};
+
+window.showSetupFromUnlock = function() {
+  hideAllViews();
+  document.getElementById('viewSetup').classList.remove('hidden');
+};
+
+window.refreshBalance = async function() {
+  if (!window.walletState) return;
+  const addr = window.walletState.address;
+  try {
+    const [utxoResp, addrResp] = await Promise.all([
+      fetch('/api/utxos/' + encodeURIComponent(addr)),
+      fetch('/api/address/' + encodeURIComponent(addr))
+    ]);
+    if (utxoResp.ok) {
+      const u = await utxoResp.json();
+      cachedUtxos = u.utxos || [];
+      document.getElementById('balSpend').textContent = u.spendable_qcr;
+      document.getElementById('balImm').textContent = u.immature_qcr;
+      document.getElementById('chainH').textContent = u.height;
+      document.getElementById('netBadge').textContent = u.network || 'mainnet';
+    }
+    if (addrResp.ok) {
+      const a = await addrResp.json();
+      const hist = (a.history || []).slice(0, 15);
+      document.getElementById('histList').innerHTML = hist.length
+        ? hist.map(h => `<div class="hist-item"><div><b>${h.is_coinbase ? 'Mined' : 'Received'}</b> <span style="color:#8b949e;">#${h.height} (${h.confirmations} conf)</span></div><div class="ok mono">+${h.received_qcr}</div></div>`).join('')
+        : 'No incoming transactions yet.';
+    }
+  } catch (e) {
+    console.error(e);
+  }
+};
+
+window.doSend = async function() {
+  const to = document.getElementById('sendTo').value.trim();
+  const amt = document.getElementById('sendAmt').value.trim();
+  const fee = document.getElementById('sendFee').value.trim();
+  if (!to || !amt || !fee) { showMsg('sendMsg', 'Fill recipient, amount, and fee.', 'err'); return; }
+  const btn = document.getElementById('sendBtn');
+  btn.disabled = true;
+  try {
+    showMsg('sendMsg', 'Fetching latest UTXOs...', 'warn');
+    await window.refreshBalance();
+    showMsg('sendMsg', 'Signing post-quantum transaction on device...', 'warn');
+    const signed = JSON.parse(sign_transaction(
+      window.walletState.wallet_json,
+      JSON.stringify(cachedUtxos),
+      to,
+      amt,
+      fee
+    ));
+    showMsg('sendMsg', 'Broadcasting signed transaction...', 'warn');
+    const r = await fetch('/api/tx/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tx_hex: signed.tx_hex })
+    });
+    const out = await r.json();
+    if (!r.ok) throw new Error(out.error || 'Broadcast failed');
+    showMsg('sendMsg', `Sent ${signed.amount_qcr} QCR!\nFee: ${signed.fee_qcr} QCR | Change: ${signed.change_qcr} QCR\nInputs: ${signed.inputs_used} (${(signed.size_bytes/1024).toFixed(1)} KB)\nTxID: ${out.txid}`, 'ok');
+    document.getElementById('sendAmt').value = '';
+    setTimeout(refreshBalance, 1500);
+  } catch (e) {
+    showMsg('sendMsg', 'Send failed: ' + (e.message || String(e)), 'err');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+window.exportKeystore = function() {
+  const enc = localStorage.getItem(STORAGE_KEY);
+  if (!enc) return;
+  const blob = new Blob([enc], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'quantacore-wallet.json';
+  a.click();
+  URL.revokeObjectURL(url);
+  showMsg('setMsg', 'Downloaded encrypted quantacore-wallet.json', 'ok');
+};
+
+window.lockWallet = function() {
+  window.walletState = null;
+  cachedUtxos = [];
+  const enc = localStorage.getItem(STORAGE_KEY);
+  if (enc) {
+    const p = JSON.parse(enc);
+    document.getElementById('lockedAddr').textContent = p.address;
+    hideAllViews();
+    document.getElementById('viewUnlock').classList.remove('hidden');
+  } else {
+    showSetupFromUnlock();
+  }
+};
+
+window.wipeWallet = function() {
+  if (!confirm('Remove encrypted wallet from this device? Make sure you backed up your 24-word seed phrase or wallet.json!')) return;
+  localStorage.removeItem(STORAGE_KEY);
+  window.walletState = null;
+  cachedUtxos = [];
+  showSetupFromUnlock();
+};
+
+async function boot() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/wallet/sw.js').catch(() => {});
+  }
+  try {
+    await init();
+    document.getElementById('wasmStatus').classList.add('hidden');
+  } catch (e) {
+    showMsg('wasmStatus', 'Failed to load WASM engine: ' + e.message, 'err');
+    return;
+  }
+  const enc = localStorage.getItem(STORAGE_KEY);
+  if (enc) {
+    try {
+      const parsed = JSON.parse(enc);
+      document.getElementById('lockedAddr').textContent = parsed.address;
+      document.getElementById('viewUnlock').classList.remove('hidden');
+      return;
+    } catch {}
+  }
+  document.getElementById('viewSetup').classList.remove('hidden');
+}
+
+boot();
+</script>
+</body>
+</html>

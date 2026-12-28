@@ -18,9 +18,13 @@ use std::time::Duration;
 
 use crate::chain::Blockchain;
 use crate::crypto::{algo_name, Address};
-use crate::p2p::sync_from_peer;
-use crate::params::{format_qcr, Network, COIN_NAME, COIN_TICKER, MAX_SUPPLY, RETARGET_INTERVAL};
+use crate::p2p::{broadcast_tx, sync_from_peer};
+use crate::params::{
+    format_qcr, Network, COIN_NAME, COIN_TICKER, MAX_SUPPLY, MAX_TX_BYTES, MIN_RELAY_FEE,
+    RETARGET_INTERVAL,
+};
 use crate::pow::block_work;
+use crate::tx::Transaction;
 
 /// Runs the QuantaCore Web Block Explorer server at `bind_addr`.
 ///
@@ -34,6 +38,7 @@ pub fn run_explorer(
     network: Network,
 ) -> std::io::Result<()> {
     let dir = data_dir.to_path_buf();
+    let peer_owned_opt: Option<String> = peer_addr.map(|s| s.to_string());
     let mirror: Option<Arc<Mutex<Blockchain>>> = if let Some(peer) = peer_addr {
         let mut chain = match Blockchain::load(&dir, Some(network)) {
             Ok(c) => c,
@@ -59,14 +64,16 @@ pub fn run_explorer(
     let listener = TcpListener::bind(bind_addr)?;
     println!("QuantaCore Web Block Explorer listening at http://{bind_addr}");
     println!("  Dashboard : http://{bind_addr}/");
-    println!("  API       : /api/status | /api/blocks | /api/block/<h> | /api/miners | /api/address/<qcr1...> | /api/search/<q>");
+    println!("  Wallet    : http://{bind_addr}/wallet");
+    println!("  API       : /api/status | /api/blocks | /api/block/<h> | /api/miners | /api/address/<qcr1...> | /api/utxos/<qcr1...> | /api/tx/submit | /api/search/<q>");
 
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
             let dir_clone = dir.clone();
             let mirror_clone = mirror.clone();
+            let peer_clone = peer_owned_opt.clone();
             std::thread::spawn(move || {
-                let _ = handle_http(stream, &dir_clone, mirror_clone);
+                let _ = handle_http(stream, &dir_clone, mirror_clone, peer_clone);
             });
         }
     }
@@ -102,47 +109,177 @@ where
     }
 }
 
+fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut data = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok((String::new(), String::new(), Vec::new()));
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if data.len() > 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP headers too large",
+            ));
+        }
+    }
+
+    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    let content_length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    // Cap request body to safely hold hex-encoded MAX_TX_BYTES (~4 MiB + overhead).
+    let max_body = MAX_TX_BYTES * 2 + 64 * 1024;
+    if content_length > max_body {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
+    }
+
+    let mut body = data[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+        if body.len() > max_body {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request body too large",
+            ));
+        }
+    }
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+
+    Ok((method, path, body))
+}
+
 fn handle_http(
     mut stream: TcpStream,
     data_dir: &PathBuf,
     mirror: Option<Arc<Mutex<Blockchain>>>,
+    peer_addr: Option<String>,
 ) -> std::io::Result<()> {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf)?;
-    if n == 0 {
+    let (method, path, req_body) = match read_http_request(&mut stream) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = serde_json::json!({ "error": e.to_string() }).to_string();
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{msg}",
+                msg.len()
+            );
+            stream.write_all(resp.as_bytes())?;
+            return stream.flush();
+        }
+    };
+    if path.is_empty() {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes())?;
+        return stream.flush();
+    }
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
 
-    let (status, content_type, body) = match route {
-        "/" | "/index.html" => (200, "text/html; charset=utf-8", render_index_html()),
+    let (status, content_type, body): (u16, &'static str, Vec<u8>) = match route {
+        "/" | "/index.html" => (
+            200,
+            "text/html; charset=utf-8",
+            render_index_html().into_bytes(),
+        ),
         "/logo.svg" => (
             200,
             "image/svg+xml",
-            include_str!("../assets/quantacore-logo.svg").to_string(),
+            include_str!("../assets/quantacore-logo.svg")
+                .as_bytes()
+                .to_vec(),
         ),
-        "/api/status" => with_chain(data_dir, &mirror, handle_status),
-        "/api/blocks" => with_chain(data_dir, &mirror, |c| handle_blocks(c, query)),
-        "/api/miners" => with_chain(data_dir, &mirror, handle_miners),
+        "/wallet" | "/wallet/" | "/wallet/index.html" => (
+            200,
+            "text/html; charset=utf-8",
+            include_str!("../wallet/index.html").as_bytes().to_vec(),
+        ),
+        "/wallet/manifest.webmanifest" => (
+            200,
+            "application/manifest+json",
+            include_str!("../wallet/manifest.webmanifest")
+                .as_bytes()
+                .to_vec(),
+        ),
+        "/wallet/sw.js" => (
+            200,
+            "application/javascript; charset=utf-8",
+            include_str!("../wallet/sw.js").as_bytes().to_vec(),
+        ),
+        "/wallet/pkg/quantacore_wasm.js" => serve_wallet_asset("quantacore_wasm.js", "application/javascript; charset=utf-8"),
+        "/wallet/pkg/quantacore_wasm_bg.wasm" => serve_wallet_asset("quantacore_wasm_bg.wasm", "application/wasm"),
+        "/api/status" => {
+            let (s, ct, b) = with_chain(data_dir, &mirror, handle_status);
+            (s, ct, b.into_bytes())
+        }
+        "/api/blocks" => {
+            let (s, ct, b) = with_chain(data_dir, &mirror, |c| handle_blocks(c, query));
+            (s, ct, b.into_bytes())
+        }
+        "/api/miners" => {
+            let (s, ct, b) = with_chain(data_dir, &mirror, handle_miners);
+            (s, ct, b.into_bytes())
+        }
+        "/api/tx/submit" if method.eq_ignore_ascii_case("POST") => {
+            let (s, ct, b) = handle_tx_submit(data_dir, &mirror, &peer_addr, &req_body);
+            (s, ct, b.into_bytes())
+        }
         _ if route.starts_with("/api/block/") => {
             let h_str = &route["/api/block/".len()..];
-            with_chain(data_dir, &mirror, |c| handle_block_detail(c, h_str))
+            let (s, ct, b) = with_chain(data_dir, &mirror, |c| handle_block_detail(c, h_str));
+            (s, ct, b.into_bytes())
         }
         _ if route.starts_with("/api/address/") => {
             let addr_str = &route["/api/address/".len()..];
-            with_chain(data_dir, &mirror, |c| handle_address(c, addr_str))
+            let (s, ct, b) = with_chain(data_dir, &mirror, |c| handle_address(c, addr_str));
+            (s, ct, b.into_bytes())
+        }
+        _ if route.starts_with("/api/utxos/") => {
+            let addr_str = &route["/api/utxos/".len()..];
+            let (s, ct, b) = with_chain(data_dir, &mirror, |c| handle_utxos(c, addr_str));
+            (s, ct, b.into_bytes())
         }
         _ if route.starts_with("/api/search/") => {
             let q = percent_decode(&route["/api/search/".len()..]);
-            with_chain(data_dir, &mirror, |c| handle_search(c, &q))
+            let (s, ct, b) = with_chain(data_dir, &mirror, |c| handle_search(c, &q));
+            (s, ct, b.into_bytes())
         }
         _ => (
             404,
             "application/json",
-            r#"{"error":"not found"}"#.to_string(),
+            br#"{"error":"not found"}"#.to_vec(),
         ),
     };
 
@@ -152,12 +289,34 @@ fn handle_http(
         404 => "Not Found",
         _ => "Internal Server Error",
     };
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(response.as_bytes())?;
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&body)?;
     stream.flush()
+}
+
+fn serve_wallet_asset(filename: &str, content_type: &'static str) -> (u16, &'static str, Vec<u8>) {
+    let candidates = [
+        PathBuf::from("wallet").join("pkg").join(filename),
+        PathBuf::from("/opt/quantacore/wallet/pkg").join(filename),
+    ];
+    for path in &candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return (200, content_type, bytes);
+        }
+    }
+    (
+        404,
+        "application/json",
+        serde_json::json!({
+            "error": format!("WASM wallet asset '{filename}' not found on server. Build wasm-wallet and copy pkg/ to wallet/pkg/.")
+        })
+        .to_string()
+        .into_bytes(),
+    )
 }
 
 fn percent_decode(s: &str) -> String {
@@ -421,6 +580,203 @@ fn handle_address(chain: &Blockchain, addr_str: &str) -> (u16, &'static str, Str
     )
 }
 
+fn handle_utxos(chain: &Blockchain, addr_str: &str) -> (u16, &'static str, String) {
+    let addr = match Address::decode(addr_str.trim()) {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                400,
+                "application/json",
+                serde_json::json!({ "error": format!("invalid address: {e}") }).to_string(),
+            )
+        }
+    };
+    let tip_h = chain.height();
+    let maturity = chain.network.coinbase_maturity();
+    let mut spendable = 0u64;
+    let mut immature = 0u64;
+    let mut utxos = Vec::new();
+
+    for (op, entry) in &chain.utxos {
+        if entry.output.algo_id == addr.algo_id && entry.output.recipient_hash == addr.pubkey_hash {
+            let confs = tip_h.saturating_sub(entry.height) + 1;
+            let is_spendable = !entry.is_coinbase || confs >= maturity;
+            if is_spendable {
+                spendable = spendable.saturating_add(entry.output.amount);
+            } else {
+                immature = immature.saturating_add(entry.output.amount);
+            }
+            utxos.push(serde_json::json!({
+                "txid": hex::encode(op.txid),
+                "vout": op.vout,
+                "amount": entry.output.amount,
+                "amount_qcr": format_qcr(entry.output.amount),
+                "height": entry.height,
+                "confirmations": confs,
+                "is_coinbase": entry.is_coinbase,
+                "spendable": is_spendable,
+                "algo_id": entry.output.algo_id,
+                "recipient_hash": hex::encode(entry.output.recipient_hash)
+            }));
+        }
+    }
+    // Sort largest spendable UTXOs first to minimize input count (smaller PQC tx size).
+    utxos.sort_by(|a, b| {
+        let sa = a["spendable"].as_bool().unwrap_or(false);
+        let sb = b["spendable"].as_bool().unwrap_or(false);
+        sb.cmp(&sa).then_with(|| {
+            b["amount"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["amount"].as_u64().unwrap_or(0))
+        })
+    });
+
+    (
+        200,
+        "application/json",
+        serde_json::json!({
+            "address": addr.encode(),
+            "network": chain.network.name(),
+            "height": tip_h,
+            "coinbase_maturity": maturity,
+            "min_relay_fee": MIN_RELAY_FEE,
+            "min_relay_fee_qcr": format_qcr(MIN_RELAY_FEE),
+            "spendable": spendable,
+            "spendable_qcr": format_qcr(spendable),
+            "immature": immature,
+            "immature_qcr": format_qcr(immature),
+            "utxos": utxos
+        })
+        .to_string(),
+    )
+}
+
+fn handle_tx_submit(
+    data_dir: &Path,
+    mirror: &Option<Arc<Mutex<Blockchain>>>,
+    peer_addr: &Option<String>,
+    req_body: &[u8],
+) -> (u16, &'static str, String) {
+    #[derive(serde::Deserialize)]
+    struct SubmitReq {
+        tx: Option<Transaction>,
+        tx_hex: Option<String>,
+    }
+
+    let req: SubmitReq = match serde_json::from_slice(req_body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                400,
+                "application/json",
+                serde_json::json!({ "error": format!("invalid JSON payload: {e}") }).to_string(),
+            )
+        }
+    };
+
+    let tx: Transaction = if let Some(t) = req.tx {
+        t
+    } else if let Some(hex_str) = req.tx_hex {
+        let raw = match hex::decode(hex_str.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "error": format!("invalid tx_hex: {e}") }).to_string(),
+                )
+            }
+        };
+        match bincode::deserialize(&raw) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "error": format!("invalid bincode tx: {e}") }).to_string(),
+                )
+            }
+        }
+    } else {
+        return (
+            400,
+            "application/json",
+            r#"{"error":"provide either 'tx' (JSON) or 'tx_hex' (bincode hex)"}"#.to_string(),
+        );
+    };
+
+    let network = if let Some(m) = mirror {
+        match m.lock() {
+            Ok(mut chain) => {
+                let net = chain.network;
+                if let Err(e) = chain.add_to_mempool(tx.clone()) {
+                    return (
+                        400,
+                        "application/json",
+                        serde_json::json!({ "error": e.to_string() }).to_string(),
+                    );
+                }
+                net
+            }
+            Err(_) => {
+                return (
+                    500,
+                    "application/json",
+                    r#"{"error":"explorer state lock error"}"#.to_string(),
+                )
+            }
+        }
+    } else {
+        match Blockchain::load(data_dir, None) {
+            Ok(mut chain) => {
+                let net = chain.network;
+                if let Err(e) = chain.add_to_mempool(tx.clone()) {
+                    return (
+                        400,
+                        "application/json",
+                        serde_json::json!({ "error": e.to_string() }).to_string(),
+                    );
+                }
+                net
+            }
+            Err(e) => {
+                return (
+                    500,
+                    "application/json",
+                    serde_json::json!({ "error": e.to_string() }).to_string(),
+                )
+            }
+        }
+    };
+
+    let txid = hex::encode(tx.txid());
+    let size_bytes = tx.serialized_size();
+    let mut broadcast_results = Vec::new();
+    if let Some(peer) = peer_addr {
+        for (p, outcome) in broadcast_tx(&[peer.clone()], network, &tx) {
+            match outcome {
+                Ok(()) => broadcast_results.push(serde_json::json!({ "peer": p, "ok": true })),
+                Err(e) => broadcast_results.push(
+                    serde_json::json!({ "peer": p, "ok": false, "error": e.to_string() }),
+                ),
+            }
+        }
+    }
+
+    (
+        200,
+        "application/json",
+        serde_json::json!({
+            "ok": true,
+            "txid": txid,
+            "size_bytes": size_bytes,
+            "broadcast": broadcast_results
+        })
+        .to_string(),
+    )
+}
+
 fn handle_search(chain: &Blockchain, query: &str) -> (u16, &'static str, String) {
     let q = query.trim();
     if q.is_empty() {
@@ -536,7 +892,7 @@ fn render_index_html() -> String {
 </head>
 <body>
 <div class="wrap">
-  <h1><img src="/logo.svg" alt="QCR" style="width:34px;height:34px;border-radius:8px;" />QuantaCore (QCR) Block Explorer</h1>
+  <h1><img src="/logo.svg" alt="QCR" style="width:34px;height:34px;border-radius:8px;" />QuantaCore (QCR) Block Explorer <a href="/wallet" style="margin-left:auto;font-size:13px;background:#1f6feb;color:#fff;text-decoration:none;padding:7px 13px;border-radius:8px;">Open Mobile Wallet &rarr;</a></h1>
   <div class="sub">Post-Quantum UTXO Ledger &bull; ML-DSA-65 (FIPS 204) &bull; SLH-DSA (FIPS 205) &bull; X25519 + ML-KEM-768 &bull; Argon2id PoW</div>
 
   <div class="cards">

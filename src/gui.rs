@@ -55,6 +55,7 @@ enum MinerEvent {
         txs: usize,
     },
     RefreshNeeded,
+    WaitingRetry(bool),
     Log(String),
     Stopped,
 }
@@ -125,6 +126,9 @@ struct QuantaCoreApp {
     max_threads: usize,
     threads: usize,
     mining: bool,
+    waiting_retry: bool,
+    auto_retry_sync: bool,
+    auto_retry_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     miner_rx: Option<Receiver<MinerEvent>>,
     blocks_mined_session: u64,
@@ -178,6 +182,9 @@ impl Default for QuantaCoreApp {
             max_threads,
             threads: default_threads,
             mining: false,
+            waiting_retry: false,
+            auto_retry_sync: true,
+            auto_retry_flag: Arc::new(AtomicBool::new(true)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             miner_rx: None,
             blocks_mined_session: 0,
@@ -592,12 +599,25 @@ impl QuantaCoreApp {
 
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Arc::clone(&stop);
+        let auto_retry_flag = Arc::new(AtomicBool::new(self.auto_retry_sync));
+        self.auto_retry_flag = Arc::clone(&auto_retry_flag);
         let (tx, rx): (Sender<MinerEvent>, Receiver<MinerEvent>) = channel();
         self.miner_rx = Some(rx);
         self.mining = true;
+        self.waiting_retry = false;
         self.log("Starting miner (loading chain & verifying peer in background)...");
 
         std::thread::spawn(move || {
+            let sleep_cancellable = |secs: u64| -> bool {
+                for _ in 0..(secs * 4) {
+                    if stop.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                !stop.load(Ordering::Relaxed)
+            };
+
             let mut chain = match Blockchain::load(&data_p, None) {
                 Ok(c) => c,
                 Err(_) => {
@@ -632,26 +652,41 @@ impl QuantaCoreApp {
                     "Local chain full verification OK ({} block(s)).",
                     chain.blocks.len()
                 )));
-                if stop.load(Ordering::Relaxed) {
-                    let _ = tx.send(MinerEvent::Stopped);
-                    return;
-                }
-                match verify_any_peer_and_sync(&mut chain, &peer_list) {
-                    Ok((active, st, synced, reorged)) => {
-                        let _ = tx.send(MinerEvent::Log(format!(
-                            "Mainnet peer verified ({active}): net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
-                            st.network,
-                            &hex::encode(st.genesis_hash)[..12],
-                            chain.height()
-                        )));
-                        let _ = tx.send(MinerEvent::RefreshNeeded);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(MinerEvent::Log(format!(
-                            "Mainnet mining blocked — peer check/sync failed: {e}"
-                        )));
+                loop {
+                    if stop.load(Ordering::Relaxed) {
                         let _ = tx.send(MinerEvent::Stopped);
                         return;
+                    }
+                    match verify_any_peer_and_sync(&mut chain, &peer_list) {
+                        Ok((active, st, synced, reorged)) => {
+                            let _ = tx.send(MinerEvent::WaitingRetry(false));
+                            let _ = tx.send(MinerEvent::Log(format!(
+                                "Mainnet peer verified ({active}): net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
+                                st.network,
+                                &hex::encode(st.genesis_hash)[..12],
+                                chain.height()
+                            )));
+                            let _ = tx.send(MinerEvent::RefreshNeeded);
+                            break;
+                        }
+                        Err(e) => {
+                            if auto_retry_flag.load(Ordering::Relaxed) {
+                                let _ = tx.send(MinerEvent::WaitingRetry(true));
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Peer sync failed ({e}) — retrying sync in 10s..."
+                                )));
+                                if !sleep_cancellable(10) {
+                                    let _ = tx.send(MinerEvent::Stopped);
+                                    return;
+                                }
+                            } else {
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Mainnet mining blocked — peer check/sync failed: {e}"
+                                )));
+                                let _ = tx.send(MinerEvent::Stopped);
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -678,10 +713,50 @@ impl QuantaCoreApp {
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(MinerEvent::Log(format!(
-                                "Mining PAUSED — all peers disconnected or stale/invalid: {e}"
-                            )));
-                            break;
+                            if auto_retry_flag.load(Ordering::Relaxed) {
+                                let _ = tx.send(MinerEvent::WaitingRetry(true));
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Mining PAUSED — {e}. Auto-retry sync every 10s..."
+                                )));
+                                let mut resynced = false;
+                                while !stop.load(Ordering::Relaxed) {
+                                    if !sleep_cancellable(10) {
+                                        break;
+                                    }
+                                    match verify_any_peer_and_sync(&mut chain, &peer_list) {
+                                        Ok((active, _, synced, reorged)) => {
+                                            let _ = tx.send(MinerEvent::WaitingRetry(false));
+                                            let _ = tx.send(MinerEvent::RefreshNeeded);
+                                            let _ = tx.send(MinerEvent::Log(format!(
+                                                "Peer synced again ({active}, synced={synced}, reorged={reorged}, height={}) — resuming mining automatically!",
+                                                chain.height()
+                                            )));
+                                            resynced = true;
+                                            break;
+                                        }
+                                        Err(retry_err) => {
+                                            if !auto_retry_flag.load(Ordering::Relaxed) {
+                                                let _ = tx.send(MinerEvent::Log(format!(
+                                                    "Auto-retry disabled; stopping miner ({retry_err})."
+                                                )));
+                                                break;
+                                            }
+                                            let _ = tx.send(MinerEvent::Log(format!(
+                                                "Still waiting for sync ({retry_err}) — retrying in 10s..."
+                                            )));
+                                        }
+                                    }
+                                }
+                                if resynced {
+                                    continue;
+                                }
+                                break;
+                            } else {
+                                let _ = tx.send(MinerEvent::Log(format!(
+                                    "Mining PAUSED — all peers disconnected or stale/invalid: {e}"
+                                )));
+                                break;
+                            }
                         }
                     }
                 }
@@ -790,6 +865,7 @@ impl QuantaCoreApp {
                     ));
                 }
                 MinerEvent::RefreshNeeded => self.refresh_status(),
+                MinerEvent::WaitingRetry(w) => self.waiting_retry = w,
                 MinerEvent::Log(msg) => self.log(msg),
                 MinerEvent::Stopped => {
                     stopped = true;
@@ -799,6 +875,7 @@ impl QuantaCoreApp {
         }
         if stopped {
             self.mining = false;
+            self.waiting_retry = false;
             self.miner_rx = None;
             self.log("Miner stopped.");
         }
@@ -1003,6 +1080,16 @@ impl eframe::App for QuantaCoreApp {
                         ui.label("CPU Threads:");
                         ui.add(egui::Slider::new(&mut self.threads, 1..=self.max_threads));
                     });
+                    if ui
+                        .checkbox(
+                            &mut self.auto_retry_sync,
+                            "Auto-retry sync & resume mining on error (every 10s)",
+                        )
+                        .changed()
+                    {
+                        self.auto_retry_flag
+                            .store(self.auto_retry_sync, Ordering::Relaxed);
+                    }
                     ui.horizontal(|ui| {
                         if !self.mining {
                             if ui
@@ -1025,11 +1112,16 @@ impl eframe::App for QuantaCoreApp {
                         {
                             self.stop_mining();
                         }
+                        let state_label = if self.waiting_retry {
+                            "RETRYING SYNC"
+                        } else if self.mining {
+                            "MINING"
+                        } else {
+                            "IDLE"
+                        };
                         ui.label(format!(
-                            "{}  |  Session Blocks: {}  |  Last Hashrate: {:.1} H/s",
-                            if self.mining { "MINING" } else { "IDLE" },
-                            self.blocks_mined_session,
-                            self.last_hashrate
+                            "{state_label}  |  Session Blocks: {}  |  Last Hashrate: {:.1} H/s",
+                            self.blocks_mined_session, self.last_hashrate
                         ));
                     });
                 });

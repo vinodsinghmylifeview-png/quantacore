@@ -43,8 +43,8 @@ const ALGO_SLH_DSA_SHAKE_128F: u8 = 0x02;
 
 fn domain_hash(domain: &str, parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(&(domain.len() as u32).to_le_bytes());
     hasher.update(domain.as_bytes());
-    hasher.update(&[0u8]);
     for part in parts {
         hasher.update(&(part.len() as u64).to_le_bytes());
         hasher.update(part);

@@ -621,6 +621,12 @@ function clearSearch() {
   document.getElementById('searchResult').style.display = 'none';
 }
 
+function fmtTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(ts * 1000);
+  return d.toLocaleString() + ' (UTC: ' + d.toISOString().replace('T', ' ').slice(0, 19) + ')';
+}
+
 function renderBlockBox(b) {
   const txHtml = b.transactions.map(t => {
     const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address}`).join('<br/>');
@@ -629,7 +635,7 @@ function renderBlockBox(b) {
       TxID: ${t.txid}<br/>${outs}</div>`;
   }).join('');
   return `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
-    <span class="mono" style="color:#8b949e;">Hash: ${b.hash} | Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
+    <span class="mono" style="color:#8b949e;">Mined: ${fmtTime(b.timestamp)}<br/>Hash: ${b.hash} | Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
 }
 
 async function showBlock(h) {

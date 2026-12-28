@@ -54,8 +54,29 @@ enum MinerEvent {
         total_work: String,
         txs: usize,
     },
+    RefreshNeeded,
     Log(String),
     Stopped,
+}
+
+fn format_unix_utc(ts: u64) -> String {
+    let secs_in_day = ts % 86_400;
+    let hour = secs_in_day / 3_600;
+    let minute = (secs_in_day % 3_600) / 60;
+    let second = secs_in_day % 60;
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = (ts / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 struct QuantaCoreApp {
@@ -90,6 +111,7 @@ struct QuantaCoreApp {
     // Explorer snapshot
     recent_blocks: Vec<BlockRow>,
     selected_block_height: Option<u64>,
+    selected_block_timestamp: u64,
     selected_block_confs: u64,
     selected_block_txs: Vec<TxDetailRow>,
 
@@ -97,6 +119,7 @@ struct QuantaCoreApp {
     send_to: String,
     send_amount: String,
     send_fee: String,
+    send_status: Option<(bool, String)>,
 
     // Miner state
     max_threads: usize,
@@ -145,11 +168,13 @@ impl Default for QuantaCoreApp {
             utxo_count: 0,
             recent_blocks: Vec::new(),
             selected_block_height: None,
+            selected_block_timestamp: 0,
             selected_block_confs: 0,
             selected_block_txs: Vec::new(),
             send_to: String::new(),
             send_amount: "10".to_string(),
             send_fee: "0.01".to_string(),
+            send_status: None,
             max_threads,
             threads: default_threads,
             mining: false,
@@ -250,6 +275,7 @@ impl QuantaCoreApp {
             Ok(chain) => {
                 if let Some(blk) = chain.blocks.get(height as usize) {
                     self.selected_block_height = Some(height);
+                    self.selected_block_timestamp = blk.header.timestamp;
                     self.selected_block_confs = chain.height().saturating_sub(height) + 1;
                     self.selected_block_txs = blk
                         .transactions
@@ -446,27 +472,35 @@ impl QuantaCoreApp {
 
     fn send_tx(&mut self) {
         if self.password.is_empty() {
-            self.log("Error: enter your wallet password to sign transactions.");
+            let msg = "Error: enter your wallet password (in Wallet & Mine tab) to sign transactions.".to_string();
+            self.send_status = Some((false, msg.clone()));
+            self.log(msg);
             return;
         }
         let to_addr = match Address::decode(self.send_to.trim()) {
             Ok(a) => a,
             Err(e) => {
-                self.log(format!("Invalid recipient address: {e}"));
+                let msg = format!("Invalid recipient address: {e}");
+                self.send_status = Some((false, msg.clone()));
+                self.log(msg);
                 return;
             }
         };
         let amount = match parse_qcr(&self.send_amount) {
             Ok(a) => a,
             Err(e) => {
-                self.log(format!("Invalid amount: {e}"));
+                let msg = format!("Invalid amount: {e}");
+                self.send_status = Some((false, msg.clone()));
+                self.log(msg);
                 return;
             }
         };
         let fee = match parse_qcr(&self.send_fee) {
             Ok(f) => f,
             Err(e) => {
-                self.log(format!("Invalid fee: {e}"));
+                let msg = format!("Invalid fee: {e}");
+                self.send_status = Some((false, msg.clone()));
+                self.log(msg);
                 return;
             }
         };
@@ -474,39 +508,59 @@ impl QuantaCoreApp {
         {
             Ok(w) => w,
             Err(e) => {
-                self.log(format!("Unlock wallet failed: {e}"));
+                let msg = format!("Unlock wallet failed: {e}");
+                self.send_status = Some((false, msg.clone()));
+                self.log(msg);
                 return;
             }
         };
         let mut chain = match Blockchain::load(&PathBuf::from(&self.data_dir), None) {
             Ok(c) => c,
             Err(e) => {
-                self.log(format!("Load chain error: {e}"));
+                let msg = format!("Load chain error: {e}");
+                self.send_status = Some((false, msg.clone()));
+                self.log(msg);
                 return;
             }
         };
         match chain.create_and_submit_tx(&wallet, to_addr, amount, fee) {
             Ok(txid) => {
                 let id_short = &hex::encode(txid)[..16];
-                self.log(format!(
+                let mut status_msg = format!(
                     "Signed ML-DSA-65 tx {id_short}... ({} QCR, fee {} QCR)",
                     format_qcr(amount),
                     format_qcr(fee)
-                ));
+                );
+                let mut all_ok = true;
+                self.log(status_msg.clone());
                 let peer = self.peer_addr.trim().to_string();
                 if !peer.is_empty() {
                     if let Some(tx) = chain.mempool.iter().find(|t| t.txid() == txid) {
                         for (p, outcome) in broadcast_tx(&[peer], chain.network, tx) {
                             match outcome {
-                                Ok(()) => self.log(format!("Broadcast tx to {p}: OK")),
-                                Err(e) => self.log(format!("Broadcast tx to {p} failed: {e}")),
+                                Ok(()) => {
+                                    let bmsg = format!("Broadcast tx to {p}: OK");
+                                    status_msg.push_str(&format!("\n{bmsg}"));
+                                    self.log(bmsg);
+                                }
+                                Err(e) => {
+                                    all_ok = false;
+                                    let bmsg = format!("Broadcast tx to {p} failed: {e}");
+                                    status_msg.push_str(&format!("\n{bmsg}"));
+                                    self.log(bmsg);
+                                }
                             }
                         }
                     }
                 }
+                self.send_status = Some((all_ok, status_msg));
                 self.refresh_status();
             }
-            Err(e) => self.log(format!("Send failed: {e}")),
+            Err(e) => {
+                let msg = format!("Send failed: {e}");
+                self.send_status = Some((false, msg.clone()));
+                self.log(msg);
+            }
         }
     }
 
@@ -527,14 +581,6 @@ impl QuantaCoreApp {
             }
         };
         let data_p = PathBuf::from(&self.data_dir);
-        let mut chain = match Blockchain::load(&data_p, None) {
-            Ok(c) => c,
-            Err(_) => {
-                self.log("Step 2: Click 'Init Devnet' first to initialize chain.redb.");
-                return;
-            }
-        };
-
         let threads = self.threads.max(1);
         let peer_list: Vec<String> = self
             .peer_addr
@@ -544,56 +590,77 @@ impl QuantaCoreApp {
             .collect();
         let peer = peer_list.first().cloned().unwrap_or_default();
 
-        // Mainnet safety gate: full local verification + multi-peer check/sync first.
-        // Devnet offline mining continues to work identically as before.
-        let require_peer = chain.network == Network::Mainnet;
-        if require_peer && peer_list.is_empty() {
-            self.log(
-                "Mainnet mining blocked: enter one or more Peer addresses (comma-separated, e.g. 127.0.0.1:9333) first.",
-            );
-            return;
-        }
-        if require_peer {
-            if let Err(e) = chain.verify_full_chain() {
-                self.log(format!(
-                    "Mainnet mining blocked — local chain verification failed: {e}"
-                ));
-                return;
-            }
-            self.log(format!(
-                "Local chain full verification OK ({} block(s)).",
-                chain.blocks.len()
-            ));
-            match verify_any_peer_and_sync(&mut chain, &peer_list) {
-                Ok((active, st, synced, reorged)) => {
-                    self.log(format!(
-                        "Mainnet peer verified ({active}): net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
-                        st.network,
-                        &hex::encode(st.genesis_hash)[..12],
-                        chain.height()
-                    ));
-                    self.refresh_status();
-                }
-                Err(e) => {
-                    self.log(format!(
-                        "Mainnet mining blocked — peer check/sync failed: {e}"
-                    ));
-                    return;
-                }
-            }
-        }
-
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Arc::clone(&stop);
         let (tx, rx): (Sender<MinerEvent>, Receiver<MinerEvent>) = channel();
         self.miner_rx = Some(rx);
         self.mining = true;
-        self.log(format!(
-            "Started Argon2id CPU miner on {} ({threads} thread(s))...",
-            chain.network
-        ));
+        self.log("Starting miner (loading chain & verifying peer in background)...");
 
         std::thread::spawn(move || {
+            let mut chain = match Blockchain::load(&data_p, None) {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = tx.send(MinerEvent::Log(
+                        "Step 2: Click 'Init Mainnet' / 'Init Devnet' first to initialize chain.redb."
+                            .to_string(),
+                    ));
+                    let _ = tx.send(MinerEvent::Stopped);
+                    return;
+                }
+            };
+
+            // Mainnet safety gate runs in the background thread so the GUI never freezes.
+            let require_peer = chain.network == Network::Mainnet;
+            if require_peer && peer_list.is_empty() {
+                let _ = tx.send(MinerEvent::Log(
+                    "Mainnet mining blocked: enter one or more Peer addresses (comma-separated, e.g. 157.20.183.142:9333) first."
+                        .to_string(),
+                ));
+                let _ = tx.send(MinerEvent::Stopped);
+                return;
+            }
+            if require_peer {
+                if let Err(e) = chain.verify_full_chain() {
+                    let _ = tx.send(MinerEvent::Log(format!(
+                        "Mainnet mining blocked — local chain verification failed: {e}"
+                    )));
+                    let _ = tx.send(MinerEvent::Stopped);
+                    return;
+                }
+                let _ = tx.send(MinerEvent::Log(format!(
+                    "Local chain full verification OK ({} block(s)).",
+                    chain.blocks.len()
+                )));
+                if stop.load(Ordering::Relaxed) {
+                    let _ = tx.send(MinerEvent::Stopped);
+                    return;
+                }
+                match verify_any_peer_and_sync(&mut chain, &peer_list) {
+                    Ok((active, st, synced, reorged)) => {
+                        let _ = tx.send(MinerEvent::Log(format!(
+                            "Mainnet peer verified ({active}): net={} | genesis={}... | synced={synced} | reorged={reorged} | height={}",
+                            st.network,
+                            &hex::encode(st.genesis_hash)[..12],
+                            chain.height()
+                        )));
+                        let _ = tx.send(MinerEvent::RefreshNeeded);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(MinerEvent::Log(format!(
+                            "Mainnet mining blocked — peer check/sync failed: {e}"
+                        )));
+                        let _ = tx.send(MinerEvent::Stopped);
+                        return;
+                    }
+                }
+            }
+
+            let _ = tx.send(MinerEvent::Log(format!(
+                "Started Argon2id CPU miner on {} ({threads} thread(s))...",
+                chain.network
+            )));
+
             while !stop.load(Ordering::Relaxed) {
                 if require_peer {
                     match verify_any_peer_and_sync(&mut chain, &peer_list) {
@@ -722,6 +789,7 @@ impl QuantaCoreApp {
                         "Mined #{height} | txs={txs} | {hashrate_hps:.1} H/s | hash={hash_short}"
                     ));
                 }
+                MinerEvent::RefreshNeeded => self.refresh_status(),
                 MinerEvent::Log(msg) => self.log(msg),
                 MinerEvent::Stopped => {
                     stopped = true;
@@ -997,6 +1065,16 @@ impl eframe::App for QuantaCoreApp {
                     {
                         self.send_tx();
                     }
+                    if let Some((is_ok, ref msg)) = self.send_status {
+                        ui.add_space(6.0);
+                        let color = if is_ok {
+                            egui::Color32::from_rgb(86, 211, 100)
+                        } else {
+                            egui::Color32::from_rgb(248, 81, 73)
+                        };
+                        ui.colored_label(color, msg);
+                    }
+                    ui.add_space(4.0);
                     ui.weak("Tip: Set 'Peer (optional)' in Wallet & Mine to broadcast immediately.");
                 });
             }
@@ -1018,9 +1096,15 @@ impl eframe::App for QuantaCoreApp {
                             ));
                             if ui.button("Close").clicked() {
                                 self.selected_block_height = None;
+                                self.selected_block_timestamp = 0;
                                 self.selected_block_txs.clear();
                             }
                         });
+                        ui.monospace(format!(
+                            "Mined: {} (timestamp: {})",
+                            format_unix_utc(self.selected_block_timestamp),
+                            self.selected_block_timestamp
+                        ));
                         for tx in &self.selected_block_txs {
                             ui.separator();
                             ui.label(

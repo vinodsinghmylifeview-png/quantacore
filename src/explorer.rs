@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use crate::chain::Blockchain;
 use crate::crypto::{algo_name, Address};
-use crate::p2p::{broadcast_tx, sync_from_peer};
+use crate::p2p::{broadcast_tx, fetch_peer_list, sync_from_peer};
 use crate::params::{
-    format_qcr, Network, COIN_NAME, COIN_TICKER, MAX_SUPPLY, MAX_TX_BYTES, MIN_RELAY_FEE,
-    RETARGET_INTERVAL,
+    format_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_MAINNET_SEEDS, MAX_SUPPLY, MAX_TX_BYTES,
+    MIN_RELAY_FEE, RETARGET_INTERVAL,
 };
 use crate::pow::block_work;
 use crate::tx::Transaction;
@@ -52,7 +52,9 @@ pub fn run_explorer(
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(3));
             if let Ok(mut guard) = bg.lock() {
-                let _ = sync_from_peer(&mut guard, &peer_owned);
+                if let Err(e) = sync_from_peer(&mut guard, &peer_owned) {
+                    eprintln!("Explorer sync error from {peer_owned}: {e}");
+                }
             }
         });
         println!("  Sync Peer : {peer} (live mirror mode, {network})");
@@ -73,7 +75,7 @@ pub fn run_explorer(
             let mirror_clone = mirror.clone();
             let peer_clone = peer_owned_opt.clone();
             std::thread::spawn(move || {
-                let _ = handle_http(stream, &dir_clone, mirror_clone, peer_clone);
+                let _ = handle_http(stream, &dir_clone, mirror_clone, peer_clone, network);
             });
         }
     }
@@ -185,6 +187,7 @@ fn handle_http(
     data_dir: &PathBuf,
     mirror: Option<Arc<Mutex<Blockchain>>>,
     peer_addr: Option<String>,
+    network: Network,
 ) -> std::io::Result<()> {
     let (method, path, req_body) = match read_http_request(&mut stream) {
         Ok(v) => v,
@@ -250,6 +253,10 @@ fn handle_http(
         }
         "/api/miners" => {
             let (s, ct, b) = with_chain(data_dir, &mirror, handle_miners);
+            (s, ct, b.into_bytes())
+        }
+        "/api/peers" => {
+            let (s, ct, b) = handle_peers(data_dir, &mirror, &peer_addr, network);
             (s, ct, b.into_bytes())
         }
         "/api/tx/submit" if method.eq_ignore_ascii_case("POST") => {
@@ -410,6 +417,66 @@ fn handle_blocks(chain: &Blockchain, query: &str) -> (u16, &'static str, String)
         "blocks": blocks
     });
     (200, "application/json", json.to_string())
+}
+
+fn handle_peers(
+    data_dir: &Path,
+    mirror: &Option<Arc<Mutex<Blockchain>>>,
+    peer_addr: &Option<String>,
+    fallback_net: Network,
+) -> (u16, &'static str, String) {
+    let net = mirror
+        .as_ref()
+        .and_then(|m| m.lock().ok().map(|g| g.network))
+        .unwrap_or(fallback_net);
+
+    let mut peers: Vec<String> = Vec::new();
+    let mut source = "seed_config";
+    if let Some(peer) = peer_addr {
+        if let Ok(list) = fetch_peer_list(peer, net) {
+            peers = list;
+            source = "live_p2p";
+        }
+    }
+    if peers.is_empty() {
+        let peers_path = data_dir.join("peers.json");
+        if let Ok(raw) = std::fs::read_to_string(peers_path) {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                peers = list;
+                source = "peers_json";
+            }
+        }
+    }
+
+    let seeds: Vec<&str> = match net {
+        Network::Mainnet => DEFAULT_MAINNET_SEEDS.to_vec(),
+        Network::Devnet => Vec::new(),
+    };
+    let mut all_unique: Vec<String> = Vec::new();
+    for s in &seeds {
+        let st = (*s).to_string();
+        if !all_unique.contains(&st) {
+            all_unique.push(st);
+        }
+    }
+    for p in &peers {
+        if !all_unique.contains(p) {
+            all_unique.push(p.clone());
+        }
+    }
+
+    (
+        200,
+        "application/json",
+        serde_json::json!({
+            "network": net.name(),
+            "source": source,
+            "node_count": all_unique.len(),
+            "seed_nodes": seeds,
+            "peers": all_unique
+        })
+        .to_string(),
+    )
 }
 
 fn handle_miners(chain: &Blockchain) -> (u16, &'static str, String) {
@@ -902,6 +969,7 @@ fn render_index_html() -> String {
     <div class="card"><div class="k">Est. Hashrate</div><div class="v" id="hps">-</div></div>
     <div class="card"><div class="k">Next Retarget</div><div class="v" id="retarget">-</div></div>
     <div class="card"><div class="k">Mempool / UTXOs</div><div class="v" id="memutxo">-</div></div>
+    <div class="card" style="cursor:pointer" onclick="showPeers()"><div class="k">Network Nodes</div><div class="v" id="nodes">-</div></div>
     <div class="card"><div class="k">Issued Supply</div><div class="v" id="supply">-</div></div>
   </div>
 
@@ -942,10 +1010,11 @@ function short(s, n=14) { return s && s.length > n ? s.slice(0, n) + '...' : s; 
 
 async function refresh() {
   try {
-    const [st, blks, mns] = await Promise.all([
+    const [st, blks, mns, prs] = await Promise.all([
       fetch('/api/status').then(r => r.json()),
       fetch(`/api/blocks?limit=${limit}&offset=${offset}`).then(r => r.json()),
-      fetch('/api/miners').then(r => r.json())
+      fetch('/api/miners').then(r => r.json()),
+      fetch('/api/peers').then(r => r.json()).catch(() => ({ node_count: 1, peers: [] }))
     ]);
     document.getElementById('net').textContent = st.network;
     document.getElementById('height').textContent = st.height;
@@ -953,6 +1022,7 @@ async function refresh() {
     document.getElementById('hps').textContent = st.est_hashrate_hps + ' H/s';
     document.getElementById('retarget').textContent = st.next_retarget_in + ' blk';
     document.getElementById('memutxo').textContent = st.mempool_len + ' / ' + st.utxo_count;
+    document.getElementById('nodes').textContent = (prs.node_count ?? '-') + ' node(s)';
     document.getElementById('supply').textContent = st.total_issued_qcr.split('.')[0] + ' QCR';
     totalBlocks = blks.total || 0;
     document.getElementById('blocks').innerHTML = (blks.blocks || []).map(b =>
@@ -992,6 +1062,19 @@ function renderBlockBox(b) {
   }).join('');
   return `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
     <span class="mono" style="color:#8b949e;">Mined: ${fmtTime(b.timestamp)}<br/>Hash: ${b.hash} | Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
+}
+
+async function showPeers() {
+  const box = document.getElementById('searchResult');
+  const r = await fetch('/api/peers');
+  const d = await r.json();
+  box.style.display = 'block';
+  const rows = (d.peers || []).map(p => {
+    const isSeed = (d.seed_nodes || []).includes(p);
+    return `<div style="margin-top:4px;" class="mono">&bull; ${p} ${isSeed ? '<span class="ok">(Official Seed)</span>' : '<span style="color:#8b949e;">(Peer Node)</span>'}</div>`;
+  }).join('');
+  box.innerHTML = `<b>Public Network Nodes (${d.node_count})</b> <span style="color:#8b949e;font-size:12px;">&bull; source: ${d.source}</span><div style="margin-top:6px;">${rows || '<div class="mono">No public peers discovered yet</div>'}</div><div style="margin-top:6px;font-size:11px;color:#8b949e;">Note: Miners behind home/office NAT routers connect outbound and are not listed publicly.</div>`;
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 async function showBlock(h) {

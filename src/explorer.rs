@@ -419,6 +419,37 @@ fn handle_blocks(chain: &Blockchain, query: &str) -> (u16, &'static str, String)
     (200, "application/json", json.to_string())
 }
 
+fn is_public_peer_addr(addr: &str) -> bool {
+    let sock: std::net::SocketAddr = match addr.trim().parse() {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    match sock.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let o = ip.octets();
+            let is_cgnat_tailscale = o[0] == 100 && (64..=127).contains(&o[1]);
+            !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+                && !is_cgnat_tailscale
+        }
+        std::net::IpAddr::V6(ip) => {
+            let is_ula = (ip.segments()[0] & 0xfe00) == 0xfc00;
+            !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula
+        }
+    }
+}
+
+fn is_peer_online(addr: &str) -> bool {
+    match addr.trim().parse::<std::net::SocketAddr>() {
+        Ok(sock) => TcpStream::connect_timeout(&sock, Duration::from_millis(600)).is_ok(),
+        Err(_) => false,
+    }
+}
+
 fn handle_peers(
     data_dir: &Path,
     mirror: &Option<Arc<Mutex<Blockchain>>>,
@@ -452,18 +483,24 @@ fn handle_peers(
         Network::Mainnet => DEFAULT_MAINNET_SEEDS.to_vec(),
         Network::Devnet => Vec::new(),
     };
-    let mut all_unique: Vec<String> = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
     for s in &seeds {
         let st = (*s).to_string();
-        if !all_unique.contains(&st) {
-            all_unique.push(st);
+        if is_public_peer_addr(&st) && !candidates.contains(&st) {
+            candidates.push(st);
         }
     }
     for p in &peers {
-        if !all_unique.contains(p) {
-            all_unique.push(p.clone());
+        if is_public_peer_addr(p) && !candidates.contains(p) {
+            candidates.push(p.clone());
         }
     }
+
+    // Only list public nodes that are actually reachable right now.
+    let online_peers: Vec<String> = candidates
+        .into_iter()
+        .filter(|addr| is_peer_online(addr))
+        .collect();
 
     (
         200,
@@ -471,9 +508,9 @@ fn handle_peers(
         serde_json::json!({
             "network": net.name(),
             "source": source,
-            "node_count": all_unique.len(),
+            "node_count": online_peers.len(),
             "seed_nodes": seeds,
-            "peers": all_unique
+            "peers": online_peers
         })
         .to_string(),
     )
@@ -1113,4 +1150,22 @@ setInterval(refresh, 3000);
 </script>
 </body>
 </html>"#.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_public_peer_addr;
+
+    #[test]
+    fn public_peer_filter_excludes_loopback_private_and_tailscale() {
+        assert!(!is_public_peer_addr("127.0.0.1:9333"));
+        assert!(!is_public_peer_addr("100.107.134.22:9333")); // Tailscale CGNAT 100.64/10
+        assert!(!is_public_peer_addr("192.168.1.10:9333"));
+        assert!(!is_public_peer_addr("10.0.0.5:9333"));
+        assert!(!is_public_peer_addr("172.16.0.1:9333"));
+        assert!(!is_public_peer_addr("0.0.0.0:9333"));
+        assert!(!is_public_peer_addr("not-an-addr"));
+        assert!(is_public_peer_addr("157.20.183.142:9333"));
+        assert!(is_public_peer_addr("82.67.175.116:9333"));
+    }
 }

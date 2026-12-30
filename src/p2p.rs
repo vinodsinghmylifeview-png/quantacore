@@ -77,6 +77,8 @@ pub enum WireMessage {
     NewBlock { block: Block },
     NewTx { tx: Transaction },
     Ack { accepted: bool, reason: String },
+    GetMempool,
+    Mempool { txs: Vec<Transaction> },
 }
 
 /// Bounded FIFO deduplication cache for loop-free gossip relay.
@@ -288,6 +290,23 @@ pub fn fetch_peer_list(addr: &str, network: Network) -> Result<Vec<String>, P2pE
         WireMessage::Peers { addrs } => Ok(addrs),
         _ => Err(P2pError::UnexpectedResponse),
     }
+}
+
+/// Fetches pending mempool transactions from `addr` and inserts valid new ones into `chain.mempool`.
+pub fn sync_mempool_from_peer(chain: &mut Blockchain, addr: &str) -> Result<usize, P2pError> {
+    let mut ch = connect_secure(addr, chain.network)?;
+    ch.send_msg(&WireMessage::GetMempool)?;
+    let txs = match ch.recv_msg::<WireMessage>()? {
+        WireMessage::Mempool { txs } => txs,
+        _ => return Ok(0), // Backwards-compatible if peer runs an older version
+    };
+    let mut added = 0usize;
+    for tx in txs {
+        if chain.add_to_mempool(tx).is_ok() {
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 /// Downloads blocks from a peer and applies **most-cumulative-work** fork choice.
@@ -748,6 +767,22 @@ pub fn handle_peer_connection(
                     spawn_gossip_tx(relay_peers, network, tx);
                 }
                 ack
+            }
+            WireMessage::GetMempool => {
+                let mut guard = shared.lock().expect("node state poisoned");
+                let _ = guard.chain.refresh_mempool();
+                // Cap batch size so even large post-quantum txs stay safely under the 8 MiB P2P frame limit.
+                let mut txs = Vec::new();
+                let mut total_bytes = 0usize;
+                for tx in &guard.chain.mempool {
+                    let est = tx.serialized_size() * 2;
+                    if total_bytes + est > 5 * 1024 * 1024 || txs.len() >= 64 {
+                        break;
+                    }
+                    total_bytes += est;
+                    txs.push(tx.clone());
+                }
+                WireMessage::Mempool { txs }
             }
             _ => WireMessage::Ack {
                 accepted: false,

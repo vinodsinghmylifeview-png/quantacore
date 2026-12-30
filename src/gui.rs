@@ -10,7 +10,8 @@ use quantacore::chain::Blockchain;
 use quantacore::crypto::{algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
 use quantacore::miner::mine_block_cancellable;
 use quantacore::p2p::{
-    broadcast_block, broadcast_tx, run_node, sync_from_peer, verify_any_peer_and_sync,
+    broadcast_block, broadcast_tx, run_node, sync_from_peer, sync_mempool_from_peer,
+    verify_any_peer_and_sync,
 };
 use quantacore::params::{
     format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_MAINNET_SEEDS,
@@ -762,6 +763,15 @@ impl QuantaCoreApp {
                 }
 
                 let _ = chain.refresh_mempool();
+                if !peer.is_empty() {
+                    if let Ok(added) = sync_mempool_from_peer(&mut chain, &peer) {
+                        if added > 0 {
+                            let _ = tx.send(MinerEvent::Log(format!(
+                                "Pulled {added} pending mempool tx(s) from {peer}."
+                            )));
+                        }
+                    }
+                }
                 let template = chain.create_block_template(miner_addr);
                 let height = template.header.height;
                 let tx_count = template.transactions.len();

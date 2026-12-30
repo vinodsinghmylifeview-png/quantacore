@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::block::Block;
 use crate::chain::{unix_now, Blockchain};
 use crate::crypto::Address;
-use crate::p2p::{broadcast_block, sync_from_peer};
+use crate::p2p::{broadcast_block, sync_from_peer, sync_mempool_from_peer};
 use crate::params::{format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER};
 use crate::pow::{bits_to_target, hash_meets_target, pow_hash, target_to_bits};
 
@@ -110,15 +110,24 @@ impl PoolRuntime {
     }
 
     fn sync_and_maybe_refresh(&mut self) {
+        let mut changed = false;
         match sync_from_peer(&mut self.chain, &self.peer_addr) {
             Ok((synced, reorged)) => {
                 if synced > 0 || reorged {
-                    self.refresh_job();
+                    changed = true;
                 }
             }
             Err(e) => {
                 eprintln!("Pool sync warning from {}: {e}", self.peer_addr);
             }
+        }
+        if let Ok(added) = sync_mempool_from_peer(&mut self.chain, &self.peer_addr) {
+            if added > 0 {
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_job();
         }
     }
 

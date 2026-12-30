@@ -97,6 +97,44 @@ export function encrypt_wallet_json(wallet_json, password) {
 }
 
 /**
+ * Runs a small batch of real QuantaCore Argon2id PoW hashes in WASM for pool share mining.
+ * @param {string} header_hex
+ * @param {number} network_id
+ * @param {number} share_bits
+ * @param {number} mem_kib
+ * @param {number} time_cost
+ * @param {bigint} start_nonce
+ * @param {number} batch_size
+ * @returns {string}
+ */
+export function mine_pool_batch(header_hex, network_id, share_bits, mem_kib, time_cost, start_nonce, batch_size) {
+    let deferred9_0;
+    let deferred9_1;
+    try {
+        const val2 = +network_id;
+        const val3 = +share_bits;
+        const val4 = +mem_kib;
+        const val5 = +time_cost;
+        const val6 = BigInt.asIntN(64, start_nonce);
+        const val7 = +batch_size;
+        const ptr0 = passStringToWasm0(header_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.mine_pool_batch(ptr0, len0, val2, val3, val4, val5, val6, val7);
+        var ptr8 = ret[0];
+        var len8 = ret[1];
+        if (ret[3]) {
+            ptr8 = 0; len8 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred9_0 = ptr8;
+        deferred9_1 = len8;
+        return getStringFromWasm0(ptr8, len8);
+    } finally {
+        wasm.__wbindgen_free(deferred9_0, deferred9_1, 1);
+    }
+}
+
+/**
  * Restores a deterministic post-quantum wallet from a 24-word BIP-39 recovery phrase.
  * @param {number} algo_id
  * @param {string} phrase

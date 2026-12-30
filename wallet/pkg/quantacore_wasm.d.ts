@@ -17,6 +17,11 @@ export function decrypt_wallet_json(encrypted_json: string, password: string): s
 export function encrypt_wallet_json(wallet_json: string, password: string): string;
 
 /**
+ * Runs a small batch of real QuantaCore Argon2id PoW hashes in WASM for pool share mining.
+ */
+export function mine_pool_batch(header_hex: string, network_id: number, share_bits: number, mem_kib: number, time_cost: number, start_nonce: bigint, batch_size: number): string;
+
+/**
  * Restores a deterministic post-quantum wallet from a 24-word BIP-39 recovery phrase.
  */
 export function restore_wallet(algo_id: number, phrase: string): string;
@@ -33,6 +38,7 @@ export interface InitOutput {
     readonly create_wallet: (a: number) => [number, number, number, number];
     readonly decrypt_wallet_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly encrypt_wallet_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly mine_pool_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number) => [number, number, number, number];
     readonly restore_wallet: (a: number, b: number, c: number) => [number, number, number, number];
     readonly sign_transaction: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly __wbindgen_exn_store: (a: number) => void;

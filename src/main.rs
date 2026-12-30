@@ -133,6 +133,30 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
         network: CliNetwork,
     },
+    /// Run the built-in lightweight HTTP Mining Pool server & Web/Mobile Miner dashboard.
+    Pool {
+        /// Pool data directory (use a separate dir alongside a running node).
+        #[arg(long, default_value = "./pool-data")]
+        data_dir: PathBuf,
+        /// HTTP bind address for the pool dashboard & API.
+        #[arg(long, default_value = "0.0.0.0:8088")]
+        bind: String,
+        /// Running P2P node address to sync from and broadcast found blocks to.
+        #[arg(long, default_value = "127.0.0.1:9333")]
+        peer: String,
+        /// Pool operator `qcr1...` address that receives block coinbase rewards.
+        #[arg(long)]
+        pool_address: String,
+        /// Network profile.
+        #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
+        network: CliNetwork,
+        /// Pool operator fee percentage (0.0 - 20.0).
+        #[arg(long, default_value_t = 1.0)]
+        fee_pct: f64,
+        /// How many times easier shares are than real block difficulty (e.g. 16 = 16x easier).
+        #[arg(long, default_value_t = 16)]
+        share_factor: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -678,6 +702,26 @@ fn main() -> Result<()> {
             network,
         } => {
             run_explorer(&data_dir, &bind, peer.as_deref(), network.into())?;
+        }
+
+        Commands::Pool {
+            data_dir,
+            bind,
+            peer,
+            pool_address,
+            network,
+            fee_pct,
+            share_factor,
+        } => {
+            quantacore::pool::run_pool(
+                &data_dir,
+                &bind,
+                &peer,
+                &pool_address,
+                network.into(),
+                fee_pct,
+                share_factor,
+            )?;
         }
     }
 

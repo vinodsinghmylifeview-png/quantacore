@@ -1,0 +1,772 @@
+//! Lightweight built-in HTTP Mining Pool Server for QuantaCore (`QCR`).
+//!
+//! Features:
+//! - Zero consensus changes — runs alongside `quantacore-node` over P2P (`--peer 127.0.0.1:9333`).
+//! - Proportional share accounting (persisted to `pool_state.json`) with configurable pool fee.
+//! - Duplicate `(job_id, nonce)` share protection.
+//! - Automatic block broadcast to the peer node when any miner's share meets full block difficulty.
+//! - Serves a mobile-friendly Web/WASM Pool Miner dashboard at `/` (with thermal/battery-safe guidance).
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::block::Block;
+use crate::chain::Blockchain;
+use crate::crypto::Address;
+use crate::p2p::{broadcast_block, sync_from_peer};
+use crate::params::{format_qcr, Network, COIN_NAME, COIN_TICKER};
+use crate::pow::{bits_to_target, hash_meets_target, pow_hash, target_to_bits};
+
+const POOL_STATE_FILE: &str = "pool_state.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct FoundBlock {
+    height: u64,
+    hash: String,
+    finder: String,
+    reward_qcr: String,
+    fee_qcr: String,
+    round_shares: u64,
+    timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PoolState {
+    round_shares: HashMap<String, u64>,
+    total_shares: HashMap<String, u64>,
+    owed_quanta: HashMap<String, u64>,
+    blocks_found: Vec<FoundBlock>,
+    total_accepted_shares: u64,
+}
+
+struct ActiveJob {
+    job_id: u64,
+    template: Block,
+    block_bits: u32,
+    share_bits: u32,
+    header_hex: String,
+    seen_nonces: HashSet<u64>,
+}
+
+struct PoolRuntime {
+    network: Network,
+    pool_address: Address,
+    peer_addr: String,
+    fee_pct: f64,
+    share_factor: u64,
+    data_dir: PathBuf,
+    chain: Blockchain,
+    state: PoolState,
+    job: ActiveJob,
+    next_job_id: u64,
+}
+
+impl PoolRuntime {
+    fn save_state(&self) {
+        let path = self.data_dir.join(POOL_STATE_FILE);
+        if let Ok(json) = serde_json::to_string_pretty(&self.state) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn refresh_job(&mut self) {
+        let _ = self.chain.refresh_mempool();
+        let template = self.chain.create_block_template(self.pool_address);
+        let block_bits = template.header.bits;
+        let share_bits = easier_bits(block_bits, self.share_factor, self.network);
+        let header_hex = hex::encode(template.header.serialize());
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        self.job = ActiveJob {
+            job_id,
+            template,
+            block_bits,
+            share_bits,
+            header_hex,
+            seen_nonces: HashSet::new(),
+        };
+    }
+
+    fn sync_and_maybe_refresh(&mut self) {
+        match sync_from_peer(&mut self.chain, &self.peer_addr) {
+            Ok((synced, reorged)) => {
+                if synced > 0 || reorged {
+                    self.refresh_job();
+                }
+            }
+            Err(e) => {
+                eprintln!("Pool sync warning from {}: {e}", self.peer_addr);
+            }
+        }
+    }
+
+    fn submit_share(&mut self, job_id: u64, nonce: u64, miner_addr_str: &str) -> (u16, String) {
+        let miner_addr = match Address::decode(miner_addr_str.trim()) {
+            Ok(a) => a.encode(),
+            Err(e) => {
+                return (
+                    400,
+                    serde_json::json!({ "ok": false, "error": format!("invalid address: {e}") })
+                        .to_string(),
+                )
+            }
+        };
+
+        if job_id != self.job.job_id {
+            return (
+                409,
+                serde_json::json!({ "ok": false, "error": "stale job_id; fetch /api/pool/work" })
+                    .to_string(),
+            );
+        }
+        if !self.job.seen_nonces.insert(nonce) {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "duplicate share nonce" }).to_string(),
+            );
+        }
+
+        let mut candidate = self.job.template.clone();
+        candidate.header.nonce = nonce;
+        let hdr_bytes = candidate.header.serialize();
+        let h = pow_hash(&hdr_bytes, self.network);
+
+        if !hash_meets_target(&h, self.job.share_bits) {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "share does not meet target" })
+                    .to_string(),
+            );
+        }
+
+        // Valid share! Credit miner.
+        *self.state.round_shares.entry(miner_addr.clone()).or_insert(0) += 1;
+        *self.state.total_shares.entry(miner_addr.clone()).or_insert(0) += 1;
+        self.state.total_accepted_shares += 1;
+
+        let mut is_block = false;
+        let mut block_height = None;
+
+        // If this share also meets full network difficulty, submit the real block!
+        if hash_meets_target(&h, self.job.block_bits) {
+            let blk_h = candidate.header.height;
+            let blk_hash = hex::encode(candidate.hash());
+            let reward = candidate
+                .transactions
+                .first()
+                .and_then(|t| t.outputs.first())
+                .map(|o| o.amount)
+                .unwrap_or(0);
+            let ts = candidate.header.timestamp;
+
+            let outcomes = broadcast_block(&[self.peer_addr.clone()], self.network, &candidate);
+            let accepted = outcomes.iter().any(|(_, r)| r.is_ok());
+            if accepted {
+                is_block = true;
+                block_height = Some(blk_h);
+                let _ = self.chain.add_block(candidate);
+
+                // Distribute block reward proportionally across current round shares.
+                let total_round: u64 = self.state.round_shares.values().sum();
+                let fee_quanta = ((reward as f64) * (self.fee_pct / 100.0)).round() as u64;
+                let distributable = reward.saturating_sub(fee_quanta);
+                if total_round > 0 {
+                    for (addr, sh) in &self.state.round_shares {
+                        let payout = ((distributable as u128) * (*sh as u128)
+                            / (total_round as u128)) as u64;
+                        if payout > 0 {
+                            *self.state.owed_quanta.entry(addr.clone()).or_insert(0) += payout;
+                        }
+                    }
+                }
+                if fee_quanta > 0 {
+                    *self
+                        .state
+                        .owed_quanta
+                        .entry(self.pool_address.encode())
+                        .or_insert(0) += fee_quanta;
+                }
+
+                self.state.blocks_found.insert(
+                    0,
+                    FoundBlock {
+                        height: blk_h,
+                        hash: blk_hash,
+                        finder: miner_addr.clone(),
+                        reward_qcr: format_qcr(reward),
+                        fee_qcr: format_qcr(fee_quanta),
+                        round_shares: total_round,
+                        timestamp: ts,
+                    },
+                );
+                if self.state.blocks_found.len() > 50 {
+                    self.state.blocks_found.pop();
+                }
+                self.state.round_shares.clear();
+                self.refresh_job();
+                println!("POOL FOUND BLOCK #{blk_h} by {miner_addr} ({total_round} round shares)!");
+            } else {
+                eprintln!("Pool block #{blk_h} rejected by peer; refreshing job.");
+                self.sync_and_maybe_refresh();
+            }
+        }
+
+        self.save_state();
+
+        let my_round = self.state.round_shares.get(&miner_addr).copied().unwrap_or(0);
+        let my_owed = self.state.owed_quanta.get(&miner_addr).copied().unwrap_or(0);
+        (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "accepted": true,
+                "is_block": is_block,
+                "block_height": block_height,
+                "my_round_shares": my_round,
+                "my_owed_qcr": format_qcr(my_owed)
+            })
+            .to_string(),
+        )
+    }
+}
+
+/// Computes an easier compact target (`network_target * factor`, clamped to `pow_limit_bits`).
+pub fn easier_bits(block_bits: u32, factor: u64, network: Network) -> u32 {
+    if factor <= 1 {
+        return block_bits;
+    }
+    let target = bits_to_target(block_bits);
+    let mut prod = [0u8; 40]; // 32 bytes * u64 fits easily in 40 bytes
+    let f = factor as u128;
+    let mut carry = 0u128;
+    for i in (0..32).rev() {
+        let cur = (target[i] as u128) * f + carry;
+        prod[i + 8] = (cur & 0xff) as u8;
+        carry = cur >> 8;
+    }
+    let mut rem = carry;
+    for i in (0..8).rev() {
+        prod[i] = (rem & 0xff) as u8;
+        rem >>= 8;
+    }
+
+    let limit = bits_to_target(network.pow_limit_bits());
+    // If overflow above 32 bytes, clamp to pow_limit_bits.
+    if prod[..8].iter().any(|&b| b != 0) {
+        return network.pow_limit_bits();
+    }
+    let mut scaled = [0u8; 32];
+    scaled.copy_from_slice(&prod[8..40]);
+    if scaled > limit {
+        network.pow_limit_bits()
+    } else {
+        target_to_bits(&scaled)
+    }
+}
+
+/// Starts the lightweight HTTP Mining Pool server at `bind_addr`.
+pub fn run_pool(
+    data_dir: &Path,
+    bind_addr: &str,
+    peer_addr: &str,
+    pool_address_str: &str,
+    network: Network,
+    fee_pct: f64,
+    share_factor: u64,
+) -> std::io::Result<()> {
+    let pool_address = Address::decode(pool_address_str.trim())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let fee_pct = fee_pct.clamp(0.0, 20.0);
+    let share_factor = share_factor.clamp(1, 1024);
+
+    std::fs::create_dir_all(data_dir)?;
+    let mut chain = match Blockchain::load(data_dir, Some(network)) {
+        Ok(c) => c,
+        Err(_) => Blockchain::init(data_dir, network)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
+    };
+    let _ = sync_from_peer(&mut chain, peer_addr);
+
+    let state_path = data_dir.join(POOL_STATE_FILE);
+    let state: PoolState = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let template = chain.create_block_template(pool_address);
+    let block_bits = template.header.bits;
+    let share_bits = easier_bits(block_bits, share_factor, network);
+    let header_hex = hex::encode(template.header.serialize());
+
+    let rt = Arc::new(Mutex::new(PoolRuntime {
+        network,
+        pool_address,
+        peer_addr: peer_addr.to_string(),
+        fee_pct,
+        share_factor,
+        data_dir: data_dir.to_path_buf(),
+        chain,
+        state,
+        job: ActiveJob {
+            job_id: 1,
+            template,
+            block_bits,
+            share_bits,
+            header_hex,
+            seen_nonces: HashSet::new(),
+        },
+        next_job_id: 2,
+    }));
+
+    // Background sync loop keeps the pool job fresh every 3 seconds.
+    let bg = Arc::clone(&rt);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(3));
+        if let Ok(mut guard) = bg.lock() {
+            guard.sync_and_maybe_refresh();
+        }
+    });
+
+    let listener = TcpListener::bind(bind_addr)?;
+    println!("{COIN_NAME} ({COIN_TICKER}) Mining Pool listening at http://{bind_addr}");
+    println!("  Network      : {network}");
+    println!("  Sync Peer    : {peer_addr}");
+    println!("  Pool Address : {}", pool_address.encode());
+    println!("  Pool Fee     : {fee_pct:.2}%");
+    println!("  Share Factor : {share_factor}x easier than block target");
+    println!("  Dashboard    : http://{bind_addr}/");
+
+    for incoming in listener.incoming() {
+        if let Ok(stream) = incoming {
+            let shared = Arc::clone(&rt);
+            std::thread::spawn(move || {
+                let _ = handle_pool_http(stream, shared);
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut data = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok((String::new(), String::new(), Vec::new()));
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if data.len() > 32 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "headers too large",
+            ));
+        }
+    }
+    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
+    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    let cl: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(64 * 1024);
+
+    let mut body = data[header_end..].to_vec();
+    while body.len() < cl {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(cl);
+    Ok((method, path, body))
+}
+
+fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::io::Result<()> {
+    let (method, path, req_body) = read_http(&mut stream)?;
+    if path.is_empty() {
+        return Ok(());
+    }
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes())?;
+        return stream.flush();
+    }
+    let route = path.split('?').next().unwrap_or(&path);
+
+    let (status, ct, body): (u16, &'static str, Vec<u8>) = match route {
+        "/" | "/index.html" => (200, "text/html; charset=utf-8", render_pool_html().into_bytes()),
+        "/logo.svg" => (
+            200,
+            "image/svg+xml",
+            include_str!("../assets/quantacore-logo.svg")
+                .as_bytes()
+                .to_vec(),
+        ),
+        "/pool-wasm/quantacore_wasm.js" => {
+            serve_wasm_file("quantacore_wasm.js", "application/javascript; charset=utf-8")
+        }
+        "/pool-wasm/quantacore_wasm_bg.wasm" => {
+            serve_wasm_file("quantacore_wasm_bg.wasm", "application/wasm")
+        }
+        "/api/pool/status" => {
+            let guard = rt.lock().unwrap();
+            let total_round: u64 = guard.state.round_shares.values().sum();
+            let mut miners: Vec<serde_json::Value> = guard
+                .state
+                .total_shares
+                .iter()
+                .map(|(addr, &tot)| {
+                    serde_json::json!({
+                        "address": addr,
+                        "round_shares": guard.state.round_shares.get(addr).copied().unwrap_or(0),
+                        "total_shares": tot,
+                        "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0))
+                    })
+                })
+                .collect();
+            miners.sort_by(|a, b| {
+                b["total_shares"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["total_shares"].as_u64().unwrap_or(0))
+            });
+            miners.truncate(25);
+            let json = serde_json::json!({
+                "network": guard.network.name(),
+                "height": guard.chain.height(),
+                "pool_address": guard.pool_address.encode(),
+                "fee_pct": guard.fee_pct,
+                "share_factor": guard.share_factor,
+                "network_bits": format!("0x{:08x}", guard.job.block_bits),
+                "share_bits": format!("0x{:08x}", guard.job.share_bits),
+                "total_round_shares": total_round,
+                "total_accepted_shares": guard.state.total_accepted_shares,
+                "active_miners": guard.state.round_shares.len(),
+                "blocks_found_count": guard.state.blocks_found.len(),
+                "recent_blocks": guard.state.blocks_found,
+                "miners": miners
+            })
+            .to_string();
+            (200, "application/json", json.into_bytes())
+        }
+        "/api/pool/work" => {
+            let guard = rt.lock().unwrap();
+            let json = serde_json::json!({
+                "job_id": guard.job.job_id,
+                "height": guard.job.template.header.height,
+                "network": guard.network.name(),
+                "network_id": guard.network.id_byte(),
+                "header_hex": guard.job.header_hex,
+                "block_bits": guard.job.block_bits,
+                "share_bits": guard.job.share_bits,
+                "argon2_mem_kib": guard.network.pow_memory_kib(),
+                "argon2_time_cost": guard.network.pow_time_cost(),
+                "argon2_lanes": guard.network.pow_lanes()
+            })
+            .to_string();
+            (200, "application/json", json.into_bytes())
+        }
+        "/api/pool/submit" if method.eq_ignore_ascii_case("POST") => {
+            #[derive(Deserialize)]
+            struct ShareReq {
+                job_id: u64,
+                nonce: u64,
+                address: String,
+            }
+            match serde_json::from_slice::<ShareReq>(&req_body) {
+                Ok(req) => {
+                    let mut guard = rt.lock().unwrap();
+                    let (s, b) = guard.submit_share(req.job_id, req.nonce, &req.address);
+                    (s, "application/json", b.into_bytes())
+                }
+                Err(e) => (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "ok": false, "error": format!("invalid JSON: {e}") })
+                        .to_string()
+                        .into_bytes(),
+                ),
+            }
+        }
+        _ if route.starts_with("/api/pool/miner/") => {
+            let addr = route["/api/pool/miner/".len()..].trim();
+            let guard = rt.lock().unwrap();
+            let json = serde_json::json!({
+                "address": addr,
+                "round_shares": guard.state.round_shares.get(addr).copied().unwrap_or(0),
+                "total_shares": guard.state.total_shares.get(addr).copied().unwrap_or(0),
+                "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0))
+            })
+            .to_string();
+            (200, "application/json", json.into_bytes())
+        }
+        _ => (
+            404,
+            "application/json",
+            br#"{"error":"not found"}"#.to_vec(),
+        ),
+    };
+
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "Internal Server Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
+fn serve_wasm_file(name: &str, ct: &'static str) -> (u16, &'static str, Vec<u8>) {
+    for p in [
+        PathBuf::from("wallet").join("pkg").join(name),
+        PathBuf::from("/opt/quantacore/wallet/pkg").join(name),
+    ] {
+        if let Ok(bytes) = std::fs::read(p) {
+            return (200, ct, bytes);
+        }
+    }
+    (
+        404,
+        "application/json",
+        br#"{"error":"wasm asset not found"}"#.to_vec(),
+    )
+}
+
+fn render_pool_html() -> String {
+    r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>QuantaCore (QCR) Mining Pool &amp; Web Miner</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg" />
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
+  h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 24px; display: flex; align-items: center; gap: 10px; }
+  .sub { color: #8b949e; font-size: 13px; margin-bottom: 16px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .card { background: #141b29; border: 1px solid #243047; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  .k { color: #8b949e; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
+  .v { font-size: 16px; font-weight: 600; font-family: ui-monospace, monospace; }
+  input { width: 100%; box-sizing: border-box; background: #0e1420; border: 1px solid #2a3954; color: #e6edf3; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, monospace; }
+  button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; }
+  button.stop { background: #9e2a2b; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #1e2738; }
+  th { color: #8b949e; font-family: system-ui, sans-serif; }
+  .ok { color: #56d364; } .warn { color: #e3b341; } .err { color: #f85149; } .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><img src="/logo.svg" alt="QCR" style="width:32px;height:32px;border-radius:8px;" />QuantaCore (QCR) Mining Pool</h1>
+  <div class="sub">Combine hashrate across PC &amp; Mobile &bull; Proportional Share Rewards &bull; Argon2id PoW (Web/WASM Miner)</div>
+
+  <div class="cards">
+    <div class="card" style="margin:0"><div class="k">Height</div><div class="v" id="pHeight">-</div></div>
+    <div class="card" style="margin:0"><div class="k">Active Miners</div><div class="v" id="pMiners">-</div></div>
+    <div class="card" style="margin:0"><div class="k">Round Shares</div><div class="v" id="pRound">-</div></div>
+    <div class="card" style="margin:0"><div class="k">Blocks Found</div><div class="v" id="pBlocks">-</div></div>
+    <div class="card" style="margin:0"><div class="k">Pool Fee</div><div class="v" id="pFee">-</div></div>
+    <div class="card" style="margin:0"><div class="k">Share Target</div><div class="v" id="pFactor">-</div></div>
+  </div>
+
+  <div class="card">
+    <div class="k">Web / Mobile Pool Miner (100% Real Argon2id Shares)</div>
+    <p style="font-size:12px;color:#8b949e;margin:4px 0 10px;">
+      Tip for phones: keep screen ON while charging to avoid battery drain or overheating.
+    </p>
+    <input id="minerAddr" placeholder="Enter your qcr1... wallet address" />
+    <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+      <button id="mineBtn" onclick="toggleMine()">&#9654; Start Pool Mining</button>
+      <span class="mono" id="mineStats">IDLE | 0.0 H/s | Accepted: 0 | Owed: 0.00000000 QCR</span>
+    </div>
+    <div id="mineLog" class="mono" style="margin-top:8px;color:#8b949e;">Ready.</div>
+  </div>
+
+  <div class="card">
+    <div class="k">Pool Miners Leaderboard</div>
+    <table>
+      <thead><tr><th>Address</th><th>Round Shares</th><th>Total Shares</th><th>Owed (QCR)</th></tr></thead>
+      <tbody id="minerRows"><tr><td colspan="4">No shares submitted yet.</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="k">Recent Blocks Found by Pool</div>
+    <table>
+      <thead><tr><th>Height</th><th>Finder</th><th>Reward</th><th>Shares</th></tr></thead>
+      <tbody id="blockRows"><tr><td colspan="4">No pool blocks found yet.</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<script type="module">
+import init, { mine_pool_batch } from '/pool-wasm/quantacore_wasm.js';
+
+let wasmReady = false;
+let mining = false;
+let accepted = 0;
+let lastHps = 0;
+let owedQcr = '0.00000000';
+let nonceCursor = Math.floor(Math.random() * 1e9);
+
+function short(s, n=16) { return s && s.length > n ? s.slice(0, n) + '...' : s; }
+function setLog(msg, cls='') {
+  const el = document.getElementById('mineLog');
+  el.textContent = msg;
+  el.className = 'mono ' + cls;
+}
+function updateStats() {
+  document.getElementById('mineStats').textContent =
+    `${mining ? 'MINING' : 'IDLE'} | ${lastHps.toFixed(1)} H/s | Accepted: ${accepted} | Owed: ${owedQcr} QCR`;
+}
+
+async function refreshPool() {
+  try {
+    const d = await fetch('/api/pool/status').then(r => r.json());
+    document.getElementById('pHeight').textContent = '#' + d.height;
+    document.getElementById('pMiners').textContent = d.active_miners;
+    document.getElementById('pRound').textContent = d.total_round_shares;
+    document.getElementById('pBlocks').textContent = d.blocks_found_count;
+    document.getElementById('pFee').textContent = d.fee_pct.toFixed(1) + '%';
+    document.getElementById('pFactor').textContent = d.share_factor + 'x easy';
+    document.getElementById('minerRows').innerHTML = (d.miners || []).length
+      ? d.miners.map(m => `<tr><td>${short(m.address, 20)}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="ok">${m.owed_qcr}</td></tr>`).join('')
+      : '<tr><td colspan="4">No shares submitted yet.</td></tr>';
+    document.getElementById('blockRows').innerHTML = (d.recent_blocks || []).length
+      ? d.recent_blocks.map(b => `<tr><td>#${b.height}</td><td>${short(b.finder, 18)}</td><td class="ok">${b.reward_qcr} QCR</td><td>${b.round_shares}</td></tr>`).join('')
+      : '<tr><td colspan="4">No pool blocks found yet.</td></tr>';
+  } catch {}
+}
+
+window.toggleMine = async function() {
+  const btn = document.getElementById('mineBtn');
+  if (mining) {
+    mining = false;
+    btn.innerHTML = '&#9654; Start Pool Mining';
+    btn.classList.remove('stop');
+    updateStats();
+    setLog('Stopped.');
+    return;
+  }
+  const addr = document.getElementById('minerAddr').value.trim();
+  if (!addr.startsWith('qcr1')) { setLog('Enter a valid qcr1... address first!', 'err'); return; }
+  localStorage.setItem('qcr_pool_addr', addr);
+  if (!wasmReady) {
+    setLog('Loading Argon2id WASM engine...', 'warn');
+    await init();
+    wasmReady = true;
+  }
+  mining = true;
+  btn.innerHTML = '&#9209; Stop Mining';
+  btn.classList.add('stop');
+  mineLoop(addr);
+};
+
+async function mineLoop(addr) {
+  while (mining) {
+    try {
+      const job = await fetch('/api/pool/work').then(r => r.json());
+      const t0 = performance.now();
+      const batch = 2; // Keep phone browser UI smooth & responsive
+      const res = JSON.parse(mine_pool_batch(
+        job.header_hex,
+        job.network_id,
+        job.share_bits,
+        job.argon2_mem_kib,
+        job.argon2_time_cost,
+        BigInt(nonceCursor),
+        batch
+      ));
+      const dt = Math.max((performance.now() - t0) / 1000, 0.05);
+      lastHps = res.hashes / dt;
+      nonceCursor += batch;
+      if (res.found) {
+        setLog('Valid share found! Submitting nonce ' + res.nonce + '...', 'ok');
+        const sub = await fetch('/api/pool/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ job_id: job.job_id, nonce: Number(res.nonce), address: addr })
+        });
+        const out = await sub.json();
+        if (sub.ok && out.accepted) {
+          accepted += 1;
+          owedQcr = out.my_owed_qcr;
+          setLog(out.is_block ? `BLOCK #${out.block_height} FOUND! Owed: ${owedQcr} QCR` : `Share accepted! Total owed: ${owedQcr} QCR`, 'ok');
+          refreshPool();
+        } else {
+          setLog('Share rejected: ' + (out.error || 'stale'), 'warn');
+        }
+      } else {
+        setLog(`Mining job #${job.job_id} (height #${job.height})...`);
+      }
+      updateStats();
+      await new Promise(r => setTimeout(r, 20)); // Yield to UI thread
+    } catch (e) {
+      setLog('Pool error: ' + e.message, 'err');
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+}
+
+const savedAddr = localStorage.getItem('qcr_pool_addr');
+if (savedAddr) document.getElementById('minerAddr').value = savedAddr;
+refreshPool();
+setInterval(refreshPool, 5000);
+</script>
+</body>
+</html>"##.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::easier_bits;
+    use crate::params::Network;
+    use crate::pow::bits_to_target;
+
+    #[test]
+    fn easier_bits_scales_up_and_clamps_to_pow_limit() {
+        let base = 0x1f1a_2f3c;
+        let easy = easier_bits(base, 16, Network::Mainnet);
+        assert!(bits_to_target(easy) >= bits_to_target(base));
+
+        let capped = easier_bits(Network::Mainnet.pow_limit_bits(), 64, Network::Mainnet);
+        assert_eq!(capped, Network::Mainnet.pow_limit_bits());
+    }
+}

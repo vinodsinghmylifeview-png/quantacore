@@ -12,6 +12,7 @@ pub mod miner;
 pub mod p2p;
 pub mod p2p_crypto;
 pub mod params;
+pub mod pool;
 pub mod pow;
 pub mod storage;
 pub mod tx;

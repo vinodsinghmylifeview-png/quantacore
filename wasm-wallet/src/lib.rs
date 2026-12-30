@@ -587,3 +587,87 @@ pub fn sign_transaction(
     })
     .to_string())
 }
+
+fn bits_to_target(bits: u32) -> [u8; 32] {
+    let exponent = (bits >> 24) as usize;
+    let mantissa = bits & 0x00ff_ffff;
+    let mut target = [0u8; 32];
+    if exponent == 0 || mantissa == 0 {
+        return target;
+    }
+    let bytes = [
+        ((mantissa >> 16) & 0xff) as u8,
+        ((mantissa >> 8) & 0xff) as u8,
+        (mantissa & 0xff) as u8,
+    ];
+    if exponent <= 3 {
+        let shift = 3 - exponent;
+        for i in 0..exponent {
+            target[32 - exponent + i] = bytes[i + shift];
+        }
+    } else if exponent <= 32 {
+        let start = 32 - exponent;
+        for i in 0..3 {
+            if start + i < 32 {
+                target[start + i] = bytes[i];
+            }
+        }
+    } else {
+        target = [0xff; 32];
+    }
+    target
+}
+
+/// Runs a small batch of real QuantaCore Argon2id PoW hashes in WASM for pool share mining.
+#[wasm_bindgen]
+pub fn mine_pool_batch(
+    header_hex: &str,
+    network_id: u8,
+    share_bits: u32,
+    mem_kib: u32,
+    time_cost: u32,
+    start_nonce: u64,
+    batch_size: u32,
+) -> Result<String, JsValue> {
+    let mut header = hex::decode(header_hex.trim())
+        .map_err(|_| JsValue::from_str("invalid header_hex"))?;
+    if header.len() < 8 {
+        return Err(JsValue::from_str("header too short"));
+    }
+    let target = bits_to_target(share_bits);
+    let mut salt = [0u8; 20];
+    salt[..19].copy_from_slice(b"QuantaCore-QCR-PoW!");
+    salt[19] = network_id;
+
+    let params = Params::new(mem_kib, time_cost, 1, Some(32))
+        .map_err(|_| JsValue::from_str("invalid Argon2id params"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    let len = header.len();
+    let count = batch_size.clamp(1, 32) as u64;
+    let mut out = [0u8; 32];
+
+    for i in 0..count {
+        let nonce = start_nonce.wrapping_add(i);
+        header[len - 8..].copy_from_slice(&nonce.to_le_bytes());
+        let prehash = domain_hash("QCR-POW-PRE-v1", &[&[network_id], &header]);
+        argon2
+            .hash_password_into(&prehash, &salt, &mut out)
+            .map_err(|_| JsValue::from_str("Argon2id hash failed"))?;
+        if out <= target {
+            return Ok(serde_json::json!({
+                "found": true,
+                "nonce": nonce,
+                "hashes": i + 1,
+                "hash_hex": hex::encode(out)
+            })
+            .to_string());
+        }
+    }
+
+    Ok(serde_json::json!({
+        "found": false,
+        "hashes": count
+    })
+    .to_string())
+}

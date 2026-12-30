@@ -19,6 +19,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -49,7 +50,7 @@ class MiningService : Service() {
     private val stopFlag = AtomicBoolean(false)
     private val totalHashes = AtomicLong(0L)
     private var wakeLock: PowerManager.WakeLock? = null
-    private var workers = mutableListOf<Thread>()
+    private val workers = CopyOnWriteArrayList<Thread>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -62,6 +63,12 @@ class MiningService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopMining()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -102,18 +109,24 @@ class MiningService : Service() {
         val monitor = Thread {
             var prevHashes = 0L
             var prevTime = System.currentTimeMillis()
-            while (!stopFlag.get()) {
-                Thread.sleep(2000)
-                val now = System.currentTimeMillis()
-                val h = totalHashes.get()
-                val dt = ((now - prevTime).coerceAtLeast(100)) / 1000.0
-                hashrate = (h - prevHashes) / dt
-                prevHashes = h
-                prevTime = now
-                updateBatteryInfo()
-                updateNotification(
-                    "$statusText • %.1f H/s • Shares: $acceptedShares • %.1f°C".format(hashrate, batteryTempC)
-                )
+            try {
+                while (!stopFlag.get() && !Thread.currentThread().isInterrupted) {
+                    Thread.sleep(2000)
+                    if (stopFlag.get()) break
+                    val now = System.currentTimeMillis()
+                    val h = totalHashes.get()
+                    val dt = ((now - prevTime).coerceAtLeast(100)) / 1000.0
+                    hashrate = (h - prevHashes) / dt
+                    prevHashes = h
+                    prevTime = now
+                    updateBatteryInfo()
+                    updateNotification(
+                        "$statusText • %.1f H/s • Shares: $acceptedShares • %.1f°C".format(hashrate, batteryTempC)
+                    )
+                }
+            } catch (_: InterruptedException) {
+                // Clean exit when user taps Stop Mining
+            } catch (_: Exception) {
             }
         }
         monitor.start()
@@ -124,7 +137,7 @@ class MiningService : Service() {
             val worker = Thread {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
                 var nonceCursor = Random.nextLong(1, 1_000_000_000L) + (tid * 100_000_000L)
-                while (!stopFlag.get()) {
+                while (!stopFlag.get() && !Thread.currentThread().isInterrupted) {
                     try {
                         val (charging, tempC) = updateBatteryInfo()
                         if (chargingOnly && !charging) {
@@ -141,6 +154,7 @@ class MiningService : Service() {
                         }
 
                         val jobJson = httpGet("$poolUrl/api/pool/work")
+                        if (stopFlag.get()) break
                         val job = JSONObject(jobJson)
                         val jobId = job.getLong("job_id")
                         poolHeight = job.getLong("height")
@@ -160,6 +174,7 @@ class MiningService : Service() {
                             nonceCursor,
                             4
                         )
+                        if (stopFlag.get()) break
                         val res = JSONObject(raw)
                         val didHashes = res.optLong("hashes", 0L)
                         totalHashes.addAndGet(didHashes)
@@ -187,10 +202,17 @@ class MiningService : Service() {
                         } else {
                             lastLog = "Mining job #$jobId (height #$poolHeight)..."
                         }
+                    } catch (_: InterruptedException) {
+                        break
                     } catch (e: Exception) {
+                        if (stopFlag.get()) break
                         statusText = "RETRYING"
                         lastLog = "Pool error: ${e.message}"
-                        Thread.sleep(3000)
+                        try {
+                            Thread.sleep(3000)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                     }
                 }
             }

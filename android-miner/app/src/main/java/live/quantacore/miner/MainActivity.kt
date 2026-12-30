@@ -76,10 +76,14 @@ class MainActivity : AppCompatActivity() {
 
         toggleBtn.setOnClickListener {
             if (MiningService.isRunning) {
-                val stopIntent = Intent(this, MiningService::class.java).apply {
-                    action = MiningService.ACTION_STOP
+                try {
+                    val stopIntent = Intent(this, MiningService::class.java).apply {
+                        action = MiningService.ACTION_STOP
+                    }
+                    startService(stopIntent)
+                } catch (e: Exception) {
+                    MiningService.lastLog = "Stop error: ${e.message}"
                 }
-                startService(stopIntent)
             } else {
                 val poolUrl = poolInput.text.toString().trim()
                 val addr = addrInput.text.toString().trim()

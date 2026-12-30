@@ -255,6 +255,14 @@ fn handle_http(
             let (s, ct, b) = with_chain(data_dir, &mirror, handle_miners);
             (s, ct, b.into_bytes())
         }
+        "/api/richlist" => {
+            let (s, ct, b) = with_chain(data_dir, &mirror, handle_richlist);
+            (s, ct, b.into_bytes())
+        }
+        "/api/charts" => {
+            let (s, ct, b) = with_chain(data_dir, &mirror, |c| handle_charts(c, query));
+            (s, ct, b.into_bytes())
+        }
         "/api/peers" => {
             let (s, ct, b) = handle_peers(data_dir, &mirror, &peer_addr, network);
             (s, ct, b.into_bytes())
@@ -511,6 +519,74 @@ fn handle_peers(
             "node_count": online_peers.len(),
             "seed_nodes": seeds,
             "peers": online_peers
+        })
+        .to_string(),
+    )
+}
+
+fn handle_richlist(chain: &Blockchain) -> (u16, &'static str, String) {
+    let mut balances: HashMap<String, (u64, usize)> = HashMap::new(); // addr -> (total_quanta, utxos)
+    for entry in chain.utxos.values() {
+        let addr = entry.output.address().encode();
+        let row = balances.entry(addr).or_insert((0, 0));
+        row.0 = row.0.saturating_add(entry.output.amount);
+        row.1 += 1;
+    }
+    let total_issued = chain.total_issued.max(1) as f64;
+    let mut rows: Vec<(String, u64, usize)> = balances
+        .into_iter()
+        .map(|(a, (amt, cnt))| (a, amt, cnt))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let list: Vec<serde_json::Value> = rows
+        .into_iter()
+        .take(25)
+        .map(|(addr, amt, cnt)| {
+            let share = (amt as f64 / total_issued) * 100.0;
+            serde_json::json!({
+                "address": addr,
+                "balance_qcr": format_qcr(amt),
+                "utxo_count": cnt,
+                "share_pct": format!("{share:.2}")
+            })
+        })
+        .collect();
+    (200, "application/json", serde_json::Value::Array(list).to_string())
+}
+
+fn handle_charts(chain: &Blockchain, query: &str) -> (u16, &'static str, String) {
+    let limit: usize = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("points="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60)
+        .clamp(10, 200);
+
+    let len = chain.blocks.len();
+    let start = len.saturating_sub(limit).max(1);
+    let mut points = Vec::new();
+    for i in start..len {
+        let blk = &chain.blocks[i];
+        let prev = &chain.blocks[i - 1];
+        let dt = blk.header.timestamp.saturating_sub(prev.header.timestamp);
+        let work = block_work(blk.header.bits);
+        let hps = work as f64 / (dt.max(1) as f64);
+        points.push(serde_json::json!({
+            "height": blk.header.height,
+            "timestamp": blk.header.timestamp,
+            "block_time_secs": dt,
+            "work": work as u64,
+            "est_hps": (hps * 10.0).round() / 10.0,
+            "bits": format!("0x{:08x}", blk.header.bits)
+        }));
+    }
+    (
+        200,
+        "application/json",
+        serde_json::json!({
+            "target_block_time_secs": 60,
+            "points": points
         })
         .to_string(),
     )
@@ -960,7 +1036,7 @@ fn handle_search(chain: &Blockchain, query: &str) -> (u16, &'static str, String)
 }
 
 fn render_index_html() -> String {
-    r#"<!DOCTYPE html>
+    r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -984,7 +1060,9 @@ fn render_index_html() -> String {
   button.sec { background: #212b3d; }
   button:disabled { opacity: 0.4; cursor: default; }
   .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
-  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+  @media (max-width: 860px) { .grid2, .charts { grid-template-columns: 1fr; } }
+  svg.chart { width: 100%; height: 120px; display: block; margin-top: 6px; }
   table { width: 100%; border-collapse: collapse; background: #141b29; border: 1px solid #243047; border-radius: 10px; overflow: hidden; }
   th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid #1e2738; font-size: 12px; font-family: ui-monospace, monospace; }
   th { background: #1a2334; color: #8b949e; font-family: system-ui, sans-serif; font-weight: 600; }
@@ -1017,6 +1095,17 @@ fn render_index_html() -> String {
   </div>
   <div id="searchResult" class="card" style="display:none;margin-bottom:16px;"></div>
 
+  <div class="charts">
+    <div class="card">
+      <div class="k">Block Time History (last 60 blocks &bull; target 60s)</div>
+      <div id="btChart"><span class="mono" style="color:#8b949e;">Loading chart...</span></div>
+    </div>
+    <div class="card">
+      <div class="k">Estimated Hashrate (H/s &bull; last 60 blocks)</div>
+      <div id="hrChart"><span class="mono" style="color:#8b949e;">Loading chart...</span></div>
+    </div>
+  </div>
+
   <div class="grid2">
     <div>
       <h3 class="section-title">Blocks (click any row for transaction details)</h3>
@@ -1037,6 +1126,12 @@ fn render_index_html() -> String {
         <thead><tr><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
         <tbody id="miners"><tr><td colspan="3">Loading...</td></tr></tbody>
       </table>
+
+      <h3 class="section-title" style="margin-top:16px;">Rich List (Top Holders)</h3>
+      <table>
+        <thead><tr><th>Address</th><th>Balance (QCR)</th><th>Share</th></tr></thead>
+        <tbody id="richlist"><tr><td colspan="3">Loading...</td></tr></tbody>
+      </table>
     </div>
   </div>
 </div>
@@ -1045,13 +1140,32 @@ let offset = 0; const limit = 20; let totalBlocks = 0;
 
 function short(s, n=14) { return s && s.length > n ? s.slice(0, n) + '...' : s; }
 
+function renderSvgLine(points, key, color, refLine) {
+  if (!points || points.length < 2) return '<span class="mono" style="color:#8b949e;">Not enough blocks</span>';
+  const W = 500, H = 110, pad = 6;
+  const vals = points.map(p => Number(p[key] || 0));
+  const maxV = Math.max(...vals, refLine || 0, 1);
+  const coords = vals.map((v, i) => {
+    const x = pad + (i / (vals.length - 1)) * (W - pad * 2);
+    const y = H - pad - (v / maxV) * (H - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  const refSvg = refLine ? `<line x1="${pad}" x2="${W - pad}" y1="${(H - pad - (refLine / maxV) * (H - pad * 2)).toFixed(1)}" y2="${(H - pad - (refLine / maxV) * (H - pad * 2)).toFixed(1)}" stroke="#e3b341" stroke-dasharray="4,4" stroke-width="1" opacity="0.7" />` : '';
+  const last = vals[vals.length - 1];
+  const minH = points[0].height, maxH = points[points.length - 1].height;
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${refSvg}<polyline fill="none" stroke="${color}" stroke-width="2" points="${coords}" /></svg>
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8b949e;" class="mono"><span>#${minH}</span><span>max: ${maxV.toFixed(1)} | latest: ${last.toFixed(1)}</span><span>#${maxH}</span></div>`;
+}
+
 async function refresh() {
   try {
-    const [st, blks, mns, prs] = await Promise.all([
+    const [st, blks, mns, prs, rl, ch] = await Promise.all([
       fetch('/api/status').then(r => r.json()),
       fetch(`/api/blocks?limit=${limit}&offset=${offset}`).then(r => r.json()),
       fetch('/api/miners').then(r => r.json()),
-      fetch('/api/peers').then(r => r.json()).catch(() => ({ node_count: 1, peers: [] }))
+      fetch('/api/peers').then(r => r.json()).catch(() => ({ node_count: 1, peers: [] })),
+      fetch('/api/richlist').then(r => r.json()).catch(() => []),
+      fetch('/api/charts?points=60').then(r => r.json()).catch(() => ({ points: [] }))
     ]);
     document.getElementById('net').textContent = st.network;
     document.getElementById('height').textContent = st.height;
@@ -1061,6 +1175,8 @@ async function refresh() {
     document.getElementById('memutxo').textContent = st.mempool_len + ' / ' + st.utxo_count;
     document.getElementById('nodes').textContent = (prs.node_count ?? '-') + ' node(s)';
     document.getElementById('supply').textContent = st.total_issued_qcr.split('.')[0] + ' QCR';
+    document.getElementById('btChart').innerHTML = renderSvgLine(ch.points || [], 'block_time_secs', '#5ad2ff', ch.target_block_time_secs || 60);
+    document.getElementById('hrChart').innerHTML = renderSvgLine(ch.points || [], 'est_hps', '#56d364', 0);
     totalBlocks = blks.total || 0;
     document.getElementById('blocks').innerHTML = (blks.blocks || []).map(b =>
       `<tr style="cursor:pointer" onclick="showBlock(${b.height})"><td>#${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td>${short(b.hash, 22)}</td></tr>`
@@ -1072,6 +1188,10 @@ async function refresh() {
     document.getElementById('miners').innerHTML = mns.length ? mns.map(m =>
       `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${m.address}';doSearch()"><td>${short(m.address, 14)}</td><td>${m.blocks}</td><td>${m.share_pct}%</td></tr>`
     ).join('') : '<tr><td colspan="3">No mined blocks yet</td></tr>';
+
+    document.getElementById('richlist').innerHTML = rl.length ? rl.map(h =>
+      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${h.address}';doSearch()"><td>${short(h.address, 14)}</td><td>${h.balance_qcr.split('.')[0]}</td><td>${h.share_pct}%</td></tr>`
+    ).join('') : '<tr><td colspan="3">No holders yet</td></tr>';
   } catch (e) { console.error(e); }
 }
 
@@ -1149,7 +1269,7 @@ refresh();
 setInterval(refresh, 3000);
 </script>
 </body>
-</html>"#.to_string()
+</html>"##.to_string()
 }
 
 #[cfg(test)]

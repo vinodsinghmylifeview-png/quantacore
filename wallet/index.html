@@ -10,6 +10,7 @@
 <link rel="icon" type="image/svg+xml" href="/logo.svg" />
 <link rel="apple-touch-icon" href="/logo.svg" />
 <link rel="manifest" href="/wallet/manifest.webmanifest" />
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer></script>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -160,7 +161,15 @@
       <div class="card">
         <div class="k">Send QCR (Signed Locally on Device)</div>
         <label>Recipient Address (qcr1...)</label>
-        <input id="sendTo" placeholder="qcr1..." />
+        <div class="row">
+          <input id="sendTo" placeholder="qcr1..." style="flex:1;" />
+          <button class="sec small" type="button" onclick="openQrScanner()">Scan QR</button>
+        </div>
+        <input id="qrFileInput" type="file" accept="image/*" capture="environment" class="hidden" onchange="scanQrImageFile(event)" />
+        <div id="qrCamWrap" class="hidden" style="margin-top:8px;">
+          <video id="qrVideo" playsinline autoplay style="width:100%;border-radius:10px;background:#000;max-height:240px;"></video>
+          <button class="sec small" style="margin-top:6px;" type="button" onclick="closeQrScanner()">Close Camera</button>
+        </div>
         <label>Amount (QCR)</label>
         <input id="sendAmt" type="number" step="any" placeholder="10" />
         <label>Network Fee (QCR)</label>
@@ -172,11 +181,12 @@
 
     <!-- RECEIVE TAB -->
     <div id="tabReceive" class="hidden">
-      <div class="card">
+      <div class="card" style="text-align:center;">
         <div class="k">Your QuantaCore Address</div>
-        <div id="recvAddr" class="mono" style="margin:10px 0;padding:12px;background:#0e1420;border:1px solid #243047;border-radius:10px;color:#5ad2ff;"></div>
+        <div id="recvQr" style="display:inline-block;background:#fff;padding:12px;border-radius:12px;margin:10px auto;"></div>
+        <div id="recvAddr" class="mono" style="margin:10px 0;padding:12px;background:#0e1420;border:1px solid #243047;border-radius:10px;color:#5ad2ff;text-align:left;"></div>
         <button onclick="copyText(walletState.address, 'recvMsg', 'Address copied!')">Copy Address</button>
-        <div id="recvMsg" class="msg hidden"></div>
+        <div id="recvMsg" class="msg hidden" style="text-align:left;"></div>
       </div>
     </div>
 
@@ -253,9 +263,82 @@ window.switchTab = function(tab) {
   if (tab === 'home') refreshBalance();
 };
 
+function renderReceiveQr(addr) {
+  const el = document.getElementById('recvQr');
+  if (!el) return;
+  if (typeof window.qrcode === 'function') {
+    const qr = window.qrcode(0, 'M');
+    qr.addData(addr);
+    qr.make();
+    el.innerHTML = qr.createImgTag(5, 2);
+  } else {
+    el.innerHTML = '<span style="color:#111;font-size:11px;">QR offline</span>';
+  }
+}
+
+let qrStream = null;
+let qrTimer = null;
+
+function applyScannedAddr(raw) {
+  const cleaned = String(raw || '').trim().replace(/^(quantacore|qcr):/i, '');
+  if (!cleaned) return false;
+  document.getElementById('sendTo').value = cleaned;
+  showMsg('sendMsg', 'Scanned address: ' + cleaned, 'ok');
+  return true;
+}
+
+window.closeQrScanner = function() {
+  if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+  if (qrStream) { qrStream.getTracks().forEach(t => t.stop()); qrStream = null; }
+  document.getElementById('qrCamWrap').classList.add('hidden');
+};
+
+window.openQrScanner = async function() {
+  if ('BarcodeDetector' in window && navigator.mediaDevices?.getUserMedia) {
+    try {
+      const detector = new BarcodeDetector({ formats: ['qr_code'] });
+      qrStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const video = document.getElementById('qrVideo');
+      video.srcObject = qrStream;
+      document.getElementById('qrCamWrap').classList.remove('hidden');
+      qrTimer = setInterval(async () => {
+        try {
+          const codes = await detector.detect(video);
+          if (codes.length && applyScannedAddr(codes[0].rawValue)) {
+            window.closeQrScanner();
+          }
+        } catch {}
+      }, 300);
+      return;
+    } catch (e) {
+      showMsg('sendMsg', 'Live camera unavailable (' + e.message + '). Choose a QR photo instead.', 'warn');
+    }
+  }
+  document.getElementById('qrFileInput').click();
+};
+
+window.scanQrImageFile = async function(ev) {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  if (!('BarcodeDetector' in window)) {
+    showMsg('sendMsg', 'QR photo scan is not supported by this browser. Paste the qcr1... address directly.', 'warn');
+    return;
+  }
+  try {
+    const bmp = await createImageBitmap(file);
+    const detector = new BarcodeDetector({ formats: ['qr_code'] });
+    const codes = await detector.detect(bmp);
+    if (codes.length && applyScannedAddr(codes[0].rawValue)) return;
+    showMsg('sendMsg', 'No QR code found in that image.', 'err');
+  } catch (e) {
+    showMsg('sendMsg', 'QR scan error: ' + e.message, 'err');
+  }
+};
+
 function enterUnlocked(state) {
   window.walletState = state;
   document.getElementById('recvAddr').textContent = state.address;
+  renderReceiveQr(state.address);
   document.getElementById('algoInfo').textContent = 'Algorithm: ' + state.algo_name;
   hideAllViews();
   document.getElementById('viewApp').classList.remove('hidden');

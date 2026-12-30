@@ -1,165 +1,737 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#0B0F17"
-    android:padding="16dp">
+    android:orientation="vertical">
 
+    <!-- Header -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical">
+        android:background="#0F1522"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="14dp">
+
+        <ImageView
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="10dp"
+            android:contentDescription="QCR Logo"
+            android:src="@mipmap/ic_launcher" />
 
         <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <ImageView
-                android:layout_width="42dp"
-                android:layout_height="42dp"
-                android:layout_marginEnd="10dp"
-                android:contentDescription="QuantaCore logo"
-                android:src="@mipmap/ic_launcher" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="QuantaCore (QCR) Miner"
-                android:textColor="#5AD2FF"
-                android:textSize="22sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="14dp"
-            android:text="Native ARM64 Rust Argon2id Pool Miner • Background Safe"
-            android:textColor="#8B949E"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="QuantaCore (QCR)"
+                android:textColor="#5AD2FF"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Post-Quantum Wallet &amp; Pool Miner"
+                android:textColor="#8B949E"
+                android:textSize="11sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:padding="14dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <!-- SETUP SCREEN (No wallet saved) -->
+            <LinearLayout
+                android:id="@+id/viewSetup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    android:background="#141B29"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Create New Wallet (24-Word Seed)"
+                        android:textColor="#5AD2FF"
+                        android:textStyle="bold" />
+
+                    <Spinner
+                        android:id="@+id/setupAlgo"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp" />
+
+                    <EditText
+                        android:id="@+id/setupPass"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:hint="Choose wallet password"
+                        android:inputType="textPassword"
+                        android:textColor="#E6EDF3"
+                        android:textColorHint="#6E7681" />
+
+                    <Button
+                        android:id="@+id/btnCreateWallet"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:backgroundTint="#1F6FEB"
+                        android:text="Create New Wallet"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    android:background="#141B29"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Login / Restore with 24-Word Seed"
+                        android:textColor="#5AD2FF"
+                        android:textStyle="bold" />
+
+                    <EditText
+                        android:id="@+id/restorePhrase"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:hint="word1 word2 ... word24"
+                        android:inputType="textMultiLine"
+                        android:minLines="2"
+                        android:textColor="#E6EDF3"
+                        android:textColorHint="#6E7681" />
+
+                    <EditText
+                        android:id="@+id/restorePass"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:hint="Set local password"
+                        android:inputType="textPassword"
+                        android:textColor="#E6EDF3"
+                        android:textColorHint="#6E7681" />
+
+                    <Button
+                        android:id="@+id/btnRestoreWallet"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:backgroundTint="#212B3D"
+                        android:text="Restore &amp; Login"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btnImportWallet"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:backgroundTint="#212B3D"
+                    android:text="Import Desktop wallet.json"
+                    android:textAllCaps="false"
+                    android:textColor="#E6EDF3" />
+
+                <TextView
+                    android:id="@+id/setupMsg"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:textColor="#F85149"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- SEED BACKUP SCREEN -->
+            <LinearLayout
+                android:id="@+id/viewSeed"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#141B29"
+                android:orientation="vertical"
+                android:padding="14dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Save Your 24-Word Recovery Phrase"
+                    android:textColor="#E3B341"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/seedWords"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="#1B1708"
+                    android:fontFamily="monospace"
+                    android:padding="12dp"
+                    android:textColor="#F5D77F"
+                    android:textSize="13sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnCopySeed"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#212B3D"
+                        android:text="Copy Seed"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF" />
+
+                    <Button
+                        android:id="@+id/btnSeedSaved"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:backgroundTint="#1F6FEB"
+                        android:text="I Saved It →"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- UNLOCK / LOGIN SCREEN -->
+            <LinearLayout
+                android:id="@+id/viewUnlock"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#141B29"
+                android:orientation="vertical"
+                android:padding="14dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Unlock Your Wallet"
+                    android:textColor="#5AD2FF"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/unlockAddr"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:fontFamily="monospace"
+                    android:textColor="#C9D1D9"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/unlockPass"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:hint="Enter wallet password"
+                    android:inputType="textPassword"
+                    android:textColor="#E6EDF3"
+                    android:textColorHint="#6E7681" />
+
+                <Button
+                    android:id="@+id/btnUnlock"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:backgroundTint="#1F6FEB"
+                    android:text="Unlock Wallet"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF" />
+
+                <Button
+                    android:id="@+id/btnSwitchWallet"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:backgroundTint="#212B3D"
+                    android:text="Create / Restore Different Wallet"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF" />
+
+                <TextView
+                    android:id="@+id/unlockMsg"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:textColor="#E3B341"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- MAIN TABBED APP -->
+            <LinearLayout
+                android:id="@+id/viewMain"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- TAB 1: MINING -->
+                <LinearLayout
+                    android:id="@+id/tabMine"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="12dp"
+                        android:background="#141B29"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Pool Server URL"
+                            android:textColor="#8B949E"
+                            android:textSize="12sp" />
+
+                        <EditText
+                            android:id="@+id/poolInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:inputType="textUri"
+                            android:text="https://pool.quantacore.live"
+                            android:textColor="#E6EDF3" />
+
+                        <TextView
+                            android:id="@+id/threadsLabel"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:text="CPU Threads: 2"
+                            android:textColor="#E6EDF3"
+                            android:textSize="13sp" />
+
+                        <SeekBar
+                            android:id="@+id/threadsBar"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:max="3"
+                            android:progress="1" />
+
+                        <CheckBox
+                            android:id="@+id/chargingCheck"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true"
+                            android:text="Mine only while charging"
+                            android:textColor="#E6EDF3" />
+
+                        <CheckBox
+                            android:id="@+id/tempCheck"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true"
+                            android:text="Auto-pause if battery > 38°C"
+                            android:textColor="#E6EDF3" />
+
+                        <Button
+                            android:id="@+id/toggleMineBtn"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:backgroundTint="#1F6FEB"
+                            android:text="▶ Start Pool Mining"
+                            android:textAllCaps="false"
+                            android:textColor="#FFFFFF"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="10dp"
+                        android:background="#141B29"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:id="@+id/mineStatsView"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:text="Status : IDLE"
+                            android:textColor="#56D364"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="#141B29"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:id="@+id/mineLogView"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:text="Ready."
+                            android:textColor="#C9D1D9"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- TAB 2: WALLET -->
+                <LinearLayout
+                    android:id="@+id/tabWallet"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="12dp"
+                        android:background="#141B29"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="SPENDABLE BALANCE"
+                            android:textColor="#8B949E"
+                            android:textSize="11sp" />
+
+                        <TextView
+                            android:id="@+id/walletBalView"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:text="0.00000000 QCR"
+                            android:textColor="#56D364"
+                            android:textSize="22sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/walletImmView"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Immature: 0.00000000 QCR"
+                            android:textColor="#8B949E"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/walletHeightView"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Height: #0"
+                            android:textColor="#8B949E"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/walletAlgoView"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:textColor="#5AD2FF"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btnRefreshWallet"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:backgroundTint="#212B3D"
+                            android:text="Refresh Balance"
+                            android:textAllCaps="false"
+                            android:textColor="#FFFFFF" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="12dp"
+                        android:background="#141B29"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="RECENT ACTIVITY"
+                            android:textColor="#8B949E"
+                            android:textSize="11sp" />
+
+                        <TextView
+                            android:id="@+id/walletHistView"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:fontFamily="monospace"
+                            android:text="Loading..."
+                            android:textColor="#C9D1D9"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnLockWallet"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#212B3D"
+                            android:text="Lock Wallet"
+                            android:textAllCaps="false"
+                            android:textColor="#FFFFFF" />
+
+                        <Button
+                            android:id="@+id/btnRemoveWallet"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:backgroundTint="#7A2326"
+                            android:text="Remove Wallet"
+                            android:textAllCaps="false"
+                            android:textColor="#FFFFFF" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- TAB 3: SEND -->
+                <LinearLayout
+                    android:id="@+id/tabSend"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="#141B29"
+                    android:orientation="vertical"
+                    android:padding="14dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Send QCR (Signed Locally on Device)"
+                        android:textColor="#5AD2FF"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <EditText
+                            android:id="@+id/sendTo"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:hint="Recipient qcr1... address"
+                            android:textColor="#E6EDF3"
+                            android:textColorHint="#6E7681" />
+
+                        <Button
+                            android:id="@+id/btnScanQr"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:backgroundTint="#212B3D"
+                            android:text="Scan QR"
+                            android:textAllCaps="false"
+                            android:textColor="#5AD2FF" />
+                    </LinearLayout>
+
+                    <EditText
+                        android:id="@+id/sendAmt"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:hint="Amount (QCR)"
+                        android:inputType="numberDecimal"
+                        android:textColor="#E6EDF3"
+                        android:textColorHint="#6E7681" />
+
+                    <EditText
+                        android:id="@+id/sendFee"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:hint="Fee (QCR)"
+                        android:inputType="numberDecimal"
+                        android:text="0.01"
+                        android:textColor="#E6EDF3" />
+
+                    <Button
+                        android:id="@+id/sendBtn"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:backgroundTint="#1F6FEB"
+                        android:text="Sign &amp; Send QCR"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/sendMsg"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:fontFamily="monospace"
+                        android:textColor="#C9D1D9"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <!-- TAB 4: RECEIVE -->
+                <LinearLayout
+                    android:id="@+id/tabReceive"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="#141B29"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:padding="16dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Your QuantaCore Address"
+                        android:textColor="#5AD2FF"
+                        android:textStyle="bold" />
+
+                    <ImageView
+                        android:id="@+id/recvQr"
+                        android:layout_width="220dp"
+                        android:layout_height="220dp"
+                        android:layout_marginTop="12dp"
+                        android:background="#FFFFFF"
+                        android:contentDescription="QCR Address QR"
+                        android:padding="8dp" />
+
+                    <TextView
+                        android:id="@+id/recvAddr"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:background="#0E1420"
+                        android:fontFamily="monospace"
+                        android:padding="10dp"
+                        android:textColor="#5AD2FF"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnCopyAddr"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#1F6FEB"
+                            android:text="Copy Address"
+                            android:textAllCaps="false"
+                            android:textColor="#FFFFFF" />
+
+                        <Button
+                            android:id="@+id/btnShareAddr"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:backgroundTint="#212B3D"
+                            android:text="Share"
+                            android:textAllCaps="false"
+                            android:textColor="#FFFFFF" />
+                    </LinearLayout>
+                </LinearLayout>
+
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- Bottom Tab Bar (visible after login) -->
+    <LinearLayout
+        android:id="@+id/bottomNav"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#0F1522"
+        android:orientation="horizontal"
+        android:padding="6dp"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/navMine"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Mining"
+            android:textAllCaps="false"
             android:textSize="12sp" />
 
-        <LinearLayout
-            android:layout_width="match_parent"
+        <Button
+            android:id="@+id/navWallet"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
-            android:background="#141B29"
-            android:orientation="vertical"
-            android:padding="14dp">
+            android:layout_weight="1"
+            android:text="Wallet"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Pool Server URL"
-                android:textColor="#8B949E"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/poolInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="textUri"
-                android:text="https://pool.quantacore.live"
-                android:textColor="#E6EDF3"
-                android:textColorHint="#6E7681" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Your Wallet Address (qcr1...)"
-                android:textColor="#8B949E"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/addrInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="qcr1..."
-                android:inputType="text"
-                android:textColor="#E6EDF3"
-                android:textColorHint="#6E7681" />
-
-            <TextView
-                android:id="@+id/threadsLabel"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="CPU Threads: 2"
-                android:textColor="#E6EDF3"
-                android:textSize="13sp" />
-
-            <SeekBar
-                android:id="@+id/threadsBar"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:max="3"
-                android:progress="1" />
-
-            <CheckBox
-                android:id="@+id/chargingCheck"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:checked="true"
-                android:text="Mine only while charging (recommended)"
-                android:textColor="#E6EDF3" />
-
-            <CheckBox
-                android:id="@+id/tempCheck"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="Auto-pause if battery > 38°C"
-                android:textColor="#E6EDF3" />
-
-            <Button
-                android:id="@+id/toggleBtn"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:backgroundTint="#1F6FEB"
-                android:text="▶ Start Pool Mining"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
+        <Button
+            android:id="@+id/navSend"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
-            android:background="#141B29"
-            android:orientation="vertical"
-            android:padding="14dp">
+            android:layout_weight="1"
+            android:text="Send"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
 
-            <TextView
-                android:id="@+id/statsView"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:text="Status   : IDLE"
-                android:textColor="#56D364"
-                android:textSize="13sp" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
+        <Button
+            android:id="@+id/navReceive"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:background="#141B29"
-            android:orientation="vertical"
-            android:padding="14dp">
-
-            <TextView
-                android:id="@+id/logView"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:text="Ready."
-                android:textColor="#C9D1D9"
-                android:textSize="12sp" />
-        </LinearLayout>
-
+            android:layout_weight="1"
+            android:text="Receive"
+            android:textAllCaps="false"
+            android:textSize="12sp" />
     </LinearLayout>
-</ScrollView>
+
+</LinearLayout>

@@ -156,6 +156,9 @@ enum Commands {
         /// How many times easier shares are than real block difficulty (e.g. 16 = 16x easier).
         #[arg(long, default_value_t = 16)]
         share_factor: u64,
+        /// Optional secret token required for `POST /api/pool/mark-paid` to deduct paid payouts.
+        #[arg(long)]
+        admin_token: Option<String>,
     },
 }
 
@@ -712,6 +715,7 @@ fn main() -> Result<()> {
             network,
             fee_pct,
             share_factor,
+            admin_token,
         } => {
             quantacore::pool::run_pool(
                 &data_dir,
@@ -721,6 +725,7 @@ fn main() -> Result<()> {
                 network.into(),
                 fee_pct,
                 share_factor,
+                admin_token,
             )?;
         }
     }

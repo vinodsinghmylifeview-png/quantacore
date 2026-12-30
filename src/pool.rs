@@ -17,10 +17,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::block::Block;
-use crate::chain::Blockchain;
+use crate::chain::{unix_now, Blockchain};
 use crate::crypto::Address;
 use crate::p2p::{broadcast_block, sync_from_peer};
-use crate::params::{format_qcr, Network, COIN_NAME, COIN_TICKER};
+use crate::params::{format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER};
 use crate::pow::{bits_to_target, hash_meets_target, pow_hash, target_to_bits};
 
 const POOL_STATE_FILE: &str = "pool_state.json";
@@ -37,10 +37,22 @@ struct FoundBlock {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PayoutRecord {
+    address: String,
+    amount_qcr: String,
+    txid: String,
+    timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PoolState {
     round_shares: HashMap<String, u64>,
     total_shares: HashMap<String, u64>,
     owed_quanta: HashMap<String, u64>,
+    #[serde(default)]
+    paid_quanta: HashMap<String, u64>,
+    #[serde(default)]
+    payout_history: Vec<PayoutRecord>,
     blocks_found: Vec<FoundBlock>,
     total_accepted_shares: u64,
 }
@@ -60,6 +72,7 @@ struct PoolRuntime {
     peer_addr: String,
     fee_pct: f64,
     share_factor: u64,
+    admin_token: Option<String>,
     data_dir: PathBuf,
     chain: Blockchain,
     state: PoolState,
@@ -237,6 +250,113 @@ impl PoolRuntime {
             .to_string(),
         )
     }
+
+    fn mark_paid(
+        &mut self,
+        admin_token: &str,
+        miner_addr: &str,
+        amount_qcr: &str,
+        txid: &str,
+    ) -> (u16, String) {
+        let res = apply_mark_paid(
+            &mut self.state,
+            self.admin_token.as_deref(),
+            admin_token,
+            miner_addr,
+            amount_qcr,
+            txid,
+        );
+        if res.0 == 200 {
+            self.save_state();
+        }
+        res
+    }
+}
+
+fn apply_mark_paid(
+    state: &mut PoolState,
+    expected_token: Option<&str>,
+    provided_token: &str,
+    miner_addr: &str,
+    amount_qcr: &str,
+    txid: &str,
+) -> (u16, String) {
+    let expected = match expected_token {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            return (
+                403,
+                serde_json::json!({ "ok": false, "error": "admin payouts disabled (start pool with --admin-token)" })
+                    .to_string(),
+            )
+        }
+    };
+    if provided_token != expected {
+        return (
+            403,
+            serde_json::json!({ "ok": false, "error": "invalid admin_token" }).to_string(),
+        );
+    }
+    let addr = match Address::decode(miner_addr.trim()) {
+        Ok(a) => a.encode(),
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": format!("invalid address: {e}") })
+                    .to_string(),
+            )
+        }
+    };
+    let amount = match parse_qcr(amount_qcr) {
+        Ok(a) if a > 0 => a,
+        _ => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "invalid amount_qcr" }).to_string(),
+            )
+        }
+    };
+    let owed = state.owed_quanta.get(&addr).copied().unwrap_or(0);
+    if amount > owed {
+        return (
+            400,
+            serde_json::json!({
+                "ok": false,
+                "error": format!("amount exceeds owed balance (owed={} QCR)", format_qcr(owed))
+            })
+            .to_string(),
+        );
+    }
+
+    let remaining = owed - amount;
+    state.owed_quanta.insert(addr.clone(), remaining);
+    let total_paid = state.paid_quanta.get(&addr).copied().unwrap_or(0) + amount;
+    state.paid_quanta.insert(addr.clone(), total_paid);
+    state.payout_history.insert(
+        0,
+        PayoutRecord {
+            address: addr.clone(),
+            amount_qcr: format_qcr(amount),
+            txid: txid.trim().to_string(),
+            timestamp: unix_now(),
+        },
+    );
+    if state.payout_history.len() > 100 {
+        state.payout_history.pop();
+    }
+
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "address": addr,
+            "paid_now_qcr": format_qcr(amount),
+            "remaining_owed_qcr": format_qcr(remaining),
+            "total_paid_qcr": format_qcr(total_paid),
+            "txid": txid.trim()
+        })
+        .to_string(),
+    )
 }
 
 /// Computes an easier compact target (`network_target * factor`, clamped to `pow_limit_bits`).
@@ -282,6 +402,7 @@ pub fn run_pool(
     network: Network,
     fee_pct: f64,
     share_factor: u64,
+    admin_token: Option<String>,
 ) -> std::io::Result<()> {
     let pool_address = Address::decode(pool_address_str.trim())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -313,6 +434,7 @@ pub fn run_pool(
         peer_addr: peer_addr.to_string(),
         fee_pct,
         share_factor,
+        admin_token,
         data_dir: data_dir.to_path_buf(),
         chain,
         state,
@@ -446,7 +568,8 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
                         "address": addr,
                         "round_shares": guard.state.round_shares.get(addr).copied().unwrap_or(0),
                         "total_shares": tot,
-                        "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0))
+                        "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0)),
+                        "paid_qcr": format_qcr(guard.state.paid_quanta.get(addr).copied().unwrap_or(0))
                     })
                 })
                 .collect();
@@ -470,6 +593,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
                 "active_miners": guard.state.round_shares.len(),
                 "blocks_found_count": guard.state.blocks_found.len(),
                 "recent_blocks": guard.state.blocks_found,
+                "recent_payouts": guard.state.payout_history,
                 "miners": miners
             })
             .to_string();
@@ -514,6 +638,35 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
                 ),
             }
         }
+        "/api/pool/mark-paid" if method.eq_ignore_ascii_case("POST") => {
+            #[derive(Deserialize)]
+            struct PaidReq {
+                admin_token: String,
+                address: String,
+                amount_qcr: String,
+                #[serde(default)]
+                txid: String,
+            }
+            match serde_json::from_slice::<PaidReq>(&req_body) {
+                Ok(req) => {
+                    let mut guard = rt.lock().unwrap();
+                    let (s, b) = guard.mark_paid(
+                        &req.admin_token,
+                        &req.address,
+                        &req.amount_qcr,
+                        &req.txid,
+                    );
+                    (s, "application/json", b.into_bytes())
+                }
+                Err(e) => (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "ok": false, "error": format!("invalid JSON: {e}") })
+                        .to_string()
+                        .into_bytes(),
+                ),
+            }
+        }
         _ if route.starts_with("/api/pool/miner/") => {
             let addr = route["/api/pool/miner/".len()..].trim();
             let guard = rt.lock().unwrap();
@@ -521,7 +674,8 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
                 "address": addr,
                 "round_shares": guard.state.round_shares.get(addr).copied().unwrap_or(0),
                 "total_shares": guard.state.total_shares.get(addr).copied().unwrap_or(0),
-                "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0))
+                "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0)),
+                "paid_qcr": format_qcr(guard.state.paid_quanta.get(addr).copied().unwrap_or(0))
             })
             .to_string();
             (200, "application/json", json.into_bytes())
@@ -622,8 +776,16 @@ fn render_pool_html() -> String {
   <div class="card">
     <div class="k">Pool Miners Leaderboard</div>
     <table>
-      <thead><tr><th>Address</th><th>Round Shares</th><th>Total Shares</th><th>Owed (QCR)</th></tr></thead>
-      <tbody id="minerRows"><tr><td colspan="4">No shares submitted yet.</td></tr></tbody>
+      <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Owed (QCR)</th><th>Paid (QCR)</th></tr></thead>
+      <tbody id="minerRows"><tr><td colspan="5">No shares submitted yet.</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="k">Recent Payouts (Verified Proof)</div>
+    <table>
+      <thead><tr><th>Address</th><th>Paid (QCR)</th><th>TxID</th></tr></thead>
+      <tbody id="payoutRows"><tr><td colspan="3">No payouts recorded yet.</td></tr></tbody>
     </table>
   </div>
 
@@ -667,8 +829,11 @@ async function refreshPool() {
     document.getElementById('pFee').textContent = d.fee_pct.toFixed(1) + '%';
     document.getElementById('pFactor').textContent = d.share_factor + 'x easy';
     document.getElementById('minerRows').innerHTML = (d.miners || []).length
-      ? d.miners.map(m => `<tr><td>${short(m.address, 20)}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="ok">${m.owed_qcr}</td></tr>`).join('')
-      : '<tr><td colspan="4">No shares submitted yet.</td></tr>';
+      ? d.miners.map(m => `<tr><td>${short(m.address, 18)}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${m.owed_qcr}</td><td class="ok">${m.paid_qcr || '0.00000000'}</td></tr>`).join('')
+      : '<tr><td colspan="5">No shares submitted yet.</td></tr>';
+    document.getElementById('payoutRows').innerHTML = (d.recent_payouts || []).length
+      ? d.recent_payouts.map(p => `<tr><td>${short(p.address, 18)}</td><td class="ok">${p.amount_qcr}</td><td>${short(p.txid, 22)}</td></tr>`).join('')
+      : '<tr><td colspan="3">No payouts recorded yet.</td></tr>';
     document.getElementById('blockRows').innerHTML = (d.recent_blocks || []).length
       ? d.recent_blocks.map(b => `<tr><td>#${b.height}</td><td>${short(b.finder, 18)}</td><td class="ok">${b.reward_qcr} QCR</td><td>${b.round_shares}</td></tr>`).join('')
       : '<tr><td colspan="4">No pool blocks found yet.</td></tr>';
@@ -768,5 +933,28 @@ mod tests {
 
         let capped = easier_bits(Network::Mainnet.pow_limit_bits(), 64, Network::Mainnet);
         assert_eq!(capped, Network::Mainnet.pow_limit_bits());
+    }
+
+    #[test]
+    fn mark_paid_validates_token_and_deducts_owed() {
+        let mut st = super::PoolState::default();
+        let addr = "qcr1q87qgzazf90wnsdg248l6j5mn53mg9zcuu5t2hdj";
+        st.owed_quanta.insert(addr.to_string(), 500 * 100_000_000);
+
+        // Disabled without token
+        let (code, _) = super::apply_mark_paid(&mut st, None, "secret", addr, "100", "tx1");
+        assert_eq!(code, 403);
+        // Wrong token rejected
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "wrong", addr, "100", "tx1");
+        assert_eq!(code, 403);
+        // Over-payout rejected
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "600", "tx1");
+        assert_eq!(code, 400);
+        // Valid partial payout deducts owed and records history
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "200", "abc123");
+        assert_eq!(code, 200);
+        assert_eq!(st.owed_quanta[addr], 300 * 100_000_000);
+        assert_eq!(st.paid_quanta[addr], 200 * 100_000_000);
+        assert_eq!(st.payout_history.len(), 1);
     }
 }

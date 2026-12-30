@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.66"
+        android:scaleY="0.66">
+
+        <!-- Outer hexagonal quantum shield (stylized Q body) -->
+        <path
+            android:pathData="M256,76 L412,166 L412,346 L256,436 L100,346 L100,166 Z"
+            android:strokeLineJoin="round"
+            android:strokeWidth="28">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="412"
+                    android:endY="436"
+                    android:startX="100"
+                    android:startY="76"
+                    android:type="linear">
+                    <item android:color="#FF6EE7FF" android:offset="0" />
+                    <item android:color="#FF2B8AFF" android:offset="0.48" />
+                    <item android:color="#FF7C5CFF" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Inner lattice hexagon -->
+        <path
+            android:fillColor="#FF0F182A"
+            android:pathData="M256,128 L367,192 L367,320 L256,384 L145,320 L145,192 Z"
+            android:strokeColor="#FF263D66"
+            android:strokeLineJoin="round"
+            android:strokeWidth="5" />
+
+        <!-- Central quantum core diamond -->
+        <path
+            android:pathData="M256,204 L301,230 L301,282 L256,308 L211,282 L211,230 Z"
+            android:strokeColor="#FF38BDF8"
+            android:strokeLineJoin="round"
+            android:strokeWidth="7" />
+        <path
+            android:pathData="M256,226 L282,256 L256,286 L230,256 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="282"
+                    android:endY="286"
+                    android:startX="230"
+                    android:startY="226"
+                    android:type="linear">
+                    <item android:color="#FFA5F3FC" android:offset="0" />
+                    <item android:color="#FF38BDF8" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Stylized Q tail -->
+        <path
+            android:pathData="M296,296 L404,404"
+            android:strokeColor="#FF070A11"
+            android:strokeLineCap="round"
+            android:strokeWidth="44" />
+        <path
+            android:pathData="M296,296 L404,404"
+            android:strokeLineCap="round"
+            android:strokeWidth="28">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="404"
+                    android:endY="404"
+                    android:startX="296"
+                    android:startY="296"
+                    android:type="linear">
+                    <item android:color="#FF6EE7FF" android:offset="0" />
+                    <item android:color="#FF2B8AFF" android:offset="0.5" />
+                    <item android:color="#FF7C5CFF" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

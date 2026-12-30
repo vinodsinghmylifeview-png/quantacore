@@ -270,7 +270,7 @@ class MiningService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("QuantaCore (QCR) Pool Miner")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_qcr_stat)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()

@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
 /wasm-wallet/target/
+/android-miner/rust-core/target/
 
 # Release packages
 /dist/

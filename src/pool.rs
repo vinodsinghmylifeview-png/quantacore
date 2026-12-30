@@ -729,20 +729,27 @@ fn render_pool_html() -> String {
 <link rel="icon" type="image/svg+xml" href="/logo.svg" />
 <style>
   :root { color-scheme: dark; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
-  h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 24px; display: flex; align-items: center; gap: 10px; }
-  .sub { color: #8b949e; font-size: 13px; margin-bottom: 16px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 16px; }
-  .card { background: #141b29; border: 1px solid #243047; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; max-width: 100%; overflow-x: hidden; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 14px; }
+  h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 22px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .sub { color: #8b949e; font-size: 12px; margin-bottom: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .card { background: #141b29; border: 1px solid #243047; border-radius: 12px; padding: 12px; margin-bottom: 12px; max-width: 100%; overflow: hidden; }
+  .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .k { color: #8b949e; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
-  .v { font-size: 16px; font-weight: 600; font-family: ui-monospace, monospace; }
-  input { width: 100%; box-sizing: border-box; background: #0e1420; border: 1px solid #2a3954; color: #e6edf3; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, monospace; }
+  .v { font-size: 15px; font-weight: 600; font-family: ui-monospace, monospace; }
+  input { width: 100%; box-sizing: border-box; background: #0e1420; border: 1px solid #2a3954; color: #e6edf3; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, monospace; font-size: 13px; }
   button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; }
   button.stop { background: #9e2a2b; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #1e2738; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; min-width: 420px; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid #1e2738; white-space: nowrap; }
   th { color: #8b949e; font-family: system-ui, sans-serif; }
+  @media (max-width: 600px) {
+    .wrap { padding: 10px; }
+    h1 { font-size: 19px; }
+    th, td { padding: 7px 6px; font-size: 11px; }
+  }
   .ok { color: #56d364; } .warn { color: #e3b341; } .err { color: #f85149; } .mono { font-family: ui-monospace, monospace; font-size: 12px; }
 </style>
 </head>
@@ -775,26 +782,32 @@ fn render_pool_html() -> String {
 
   <div class="card">
     <div class="k">Pool Miners Leaderboard</div>
-    <table>
-      <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Owed (QCR)</th><th>Paid (QCR)</th></tr></thead>
-      <tbody id="minerRows"><tr><td colspan="5">No shares submitted yet.</td></tr></tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Owed (QCR)</th><th>Paid (QCR)</th></tr></thead>
+        <tbody id="minerRows"><tr><td colspan="5">No shares submitted yet.</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="card">
     <div class="k">Recent Payouts (Verified Proof)</div>
-    <table>
-      <thead><tr><th>Address</th><th>Paid (QCR)</th><th>TxID</th></tr></thead>
-      <tbody id="payoutRows"><tr><td colspan="3">No payouts recorded yet.</td></tr></tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Address</th><th>Paid (QCR)</th><th>TxID</th></tr></thead>
+        <tbody id="payoutRows"><tr><td colspan="3">No payouts recorded yet.</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="card">
     <div class="k">Recent Blocks Found by Pool</div>
-    <table>
-      <thead><tr><th>Height</th><th>Finder</th><th>Reward</th><th>Shares</th></tr></thead>
-      <tbody id="blockRows"><tr><td colspan="4">No pool blocks found yet.</td></tr></tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Height</th><th>Finder</th><th>Reward</th><th>Shares</th></tr></thead>
+        <tbody id="blockRows"><tr><td colspan="4">No pool blocks found yet.</td></tr></tbody>
+      </table>
+    </div>
   </div>
 </div>
 

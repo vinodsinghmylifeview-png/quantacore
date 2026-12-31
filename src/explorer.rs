@@ -570,13 +570,25 @@ fn handle_charts(chain: &Blockchain, query: &str) -> (u16, &'static str, String)
         let blk = &chain.blocks[i];
         let prev = &chain.blocks[i - 1];
         let dt = blk.header.timestamp.saturating_sub(prev.header.timestamp);
-        let work = block_work(blk.header.bits);
-        let hps = work as f64 / (dt.max(1) as f64);
+        // 10-block rolling window removes single-block luck spikes from the hashrate chart.
+        let win_start = i.saturating_sub(10).max(1);
+        let mut work_sum = 0u128;
+        let mut time_sum = 0u64;
+        for j in win_start..=i {
+            work_sum = work_sum.saturating_add(block_work(chain.blocks[j].header.bits));
+            time_sum = time_sum.saturating_add(
+                chain.blocks[j]
+                    .header
+                    .timestamp
+                    .saturating_sub(chain.blocks[j - 1].header.timestamp),
+            );
+        }
+        let hps = work_sum as f64 / (time_sum.max(1) as f64);
         points.push(serde_json::json!({
             "height": blk.header.height,
             "timestamp": blk.header.timestamp,
             "block_time_secs": dt,
-            "work": work as u64,
+            "work": block_work(blk.header.bits) as u64,
             "est_hps": (hps * 10.0).round() / 10.0,
             "bits": format!("0x{:08x}", blk.header.bits)
         }));
@@ -1084,6 +1096,17 @@ fn render_index_html() -> String {
   .hero-links { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; }
   .hero-links a { color: #8b949e; text-decoration: none; }
   .hero-links a:hover { color: #5ad2ff; }
+  .prog-wrap { background: #141b29; border: 1px solid #243047; border-radius: 10px; padding: 11px 14px; margin-bottom: 16px; }
+  .prog-bar { height: 8px; background: #0b0f17; border-radius: 999px; overflow: hidden; margin-top: 7px; }
+  .prog-fill { height: 100%; background: linear-gradient(90deg, #5ad2ff, #56d364); border-radius: 999px; }
+  .cmd-box { display: flex; gap: 8px; align-items: center; background: #0b0f17; border: 1px solid #243047; border-radius: 8px; padding: 9px 12px; margin-top: 8px; }
+  .cmd-box code { flex: 1; font-size: 12px; color: #7ce8ff; overflow-x: auto; white-space: nowrap; }
+  .copy-btn { background: #212b3d; color: #e6edf3; border: 1px solid #303d55; border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer; margin-left: 6px; }
+  .copy-btn:hover { border-color: #5ad2ff; }
+  .footer { margin-top: 24px; padding-top: 16px; border-top: 1px solid #1e2738; font-size: 12px; color: #8b949e; display: flex; flex-direction: column; gap: 8px; }
+  .footer-links { display: flex; flex-wrap: wrap; gap: 14px; }
+  .footer-links a { color: #5ad2ff; text-decoration: none; }
+  .footer-links a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -1116,12 +1139,13 @@ fn render_index_html() -> String {
       </a>
     </div>
     <div class="hero-links">
+      <a href="https://x.com/QuantaCore_QCR" target="_blank" rel="noopener">X (@QuantaCore_QCR)</a>
+      <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener">Telegram</a>
+      <a href="https://github.com/vinodsinghmylifeview-png/quantacore" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://bitcointalk.org/index.php?topic=5604744" target="_blank" rel="noopener">BitcoinTalk [ANN]</a>
       <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/WHITEPAPER.md" target="_blank" rel="noopener">Whitepaper</a>
       <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/SPEC.md" target="_blank" rel="noopener">Protocol Spec</a>
       <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/SECURITY_AUDIT.md" target="_blank" rel="noopener">Security Audit</a>
-      <a href="https://github.com/vinodsinghmylifeview-png/quantacore" target="_blank" rel="noopener">GitHub</a>
-      <a href="https://bitcointalk.org/index.php?topic=5604744" target="_blank" rel="noopener">BitcoinTalk [ANN]</a>
-      <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener">Telegram</a>
     </div>
   </div>
 
@@ -1134,6 +1158,14 @@ fn render_index_html() -> String {
     <div class="card"><div class="k">Mempool / UTXOs</div><div class="v" id="memutxo">-</div></div>
     <div class="card" style="cursor:pointer" onclick="showPeers()"><div class="k">Network Nodes</div><div class="v" id="nodes">-</div></div>
     <div class="card"><div class="k">Issued Supply</div><div class="v" id="supply">-</div></div>
+  </div>
+
+  <div class="prog-wrap">
+    <div style="display:flex;justify-content:space-between;font-size:12px;flex-wrap:wrap;gap:6px;" class="mono">
+      <span id="supText">Supply: - / 10,000,000,000 QCR</span>
+      <span id="halvText" style="color:#5ad2ff;">Next Halving: Block #2,000,000</span>
+    </div>
+    <div class="prog-bar"><div class="prog-fill" id="supFill" style="width:0.2%"></div></div>
   </div>
 
   <div class="search">
@@ -1149,7 +1181,7 @@ fn render_index_html() -> String {
       <div id="btChart"><span class="mono" style="color:#8b949e;">Loading chart...</span></div>
     </div>
     <div class="card">
-      <div class="k">Estimated Hashrate (H/s &bull; last 60 blocks)</div>
+      <div class="k">Estimated Hashrate (10-Block Rolling Avg &bull; H/s)</div>
       <div id="hrChart"><span class="mono" style="color:#8b949e;">Loading chart...</span></div>
     </div>
   </div>
@@ -1188,11 +1220,40 @@ fn render_index_html() -> String {
       </div>
     </div>
   </div>
+  <div class="card" style="margin-top:18px;">
+    <div class="k">Help Decentralize QuantaCore &mdash; Run a Volunteer Seed Node (1 Command)</div>
+    <div class="cmd-box">
+      <code id="seedCmd">curl -fsSL https://raw.githubusercontent.com/vinodsinghmylifeview-png/quantacore/main/scripts/install-seed-node.sh | sudo bash</code>
+      <button class="copy-btn" onclick="copyVal(document.getElementById('seedCmd').textContent, this)">Copy</button>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div class="footer-links">
+      <a href="https://x.com/QuantaCore_QCR" target="_blank" rel="noopener">X (@QuantaCore_QCR)</a>
+      <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener">Telegram Community</a>
+      <a href="https://github.com/vinodsinghmylifeview-png/quantacore" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://bitcointalk.org/index.php?topic=5604744" target="_blank" rel="noopener">BitcoinTalk [ANN]</a>
+      <a href="https://pool.quantacore.live" target="_blank" rel="noopener">Mining Pool</a>
+      <a href="/wallet">Mobile Wallet</a>
+    </div>
+    <div class="mono" style="word-break:break-all;">
+      Official Seed: 157.20.183.142:9333 &bull; Genesis: a69abe1ebd0b132cfcb0d8c50624297eff86be38c6280015605f23f386aa3b14
+    </div>
+  </div>
 </div>
 <script>
 let offset = 0; const limit = 20; let totalBlocks = 0;
 
 function short(s, n=14) { return s && s.length > n ? s.slice(0, n) + '...' : s; }
+
+function copyVal(text, btn) {
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(text).then(() => {
+      if (btn) { const old = btn.textContent; btn.textContent = 'Copied!'; setTimeout(() => btn.textContent = old, 1200); }
+    });
+  }
+}
 
 function renderSvgLine(points, key, color, refLine) {
   if (!points || points.length < 2) return '<span class="mono" style="color:#8b949e;">Not enough blocks</span>';
@@ -1228,7 +1289,15 @@ async function refresh() {
     document.getElementById('retarget').textContent = st.next_retarget_in + ' blk';
     document.getElementById('memutxo').textContent = st.mempool_len + ' / ' + st.utxo_count;
     document.getElementById('nodes').textContent = (prs.node_count ?? '-') + ' node(s)';
-    document.getElementById('supply').textContent = st.total_issued_qcr.split('.')[0] + ' QCR';
+    const issuedNum = Number(st.total_issued_qcr || 0);
+    const maxNum = Number(st.max_supply_qcr || 10000000000);
+    const pct = Math.min(100, (issuedNum / maxNum) * 100);
+    document.getElementById('supply').textContent = Math.floor(issuedNum).toLocaleString() + ' QCR';
+    document.getElementById('supText').textContent = `Supply: ${Math.floor(issuedNum).toLocaleString()} / 10,000,000,000 QCR (${pct.toFixed(3)}%)`;
+    const nextHalv = (Math.floor(Number(st.height || 0) / 2000000) + 1) * 2000000;
+    const halvLeft = Math.max(0, nextHalv - Number(st.height || 0));
+    document.getElementById('halvText').textContent = `Next Halving: #${nextHalv.toLocaleString()} (${halvLeft.toLocaleString()} blocks left)`;
+    document.getElementById('supFill').style.width = Math.max(0.4, pct).toFixed(3) + '%';
     document.getElementById('btChart').innerHTML = renderSvgLine(ch.points || [], 'block_time_secs', '#5ad2ff', ch.target_block_time_secs || 60);
     document.getElementById('hrChart').innerHTML = renderSvgLine(ch.points || [], 'est_hps', '#56d364', 0);
     totalBlocks = blks.total || 0;
@@ -1266,13 +1335,13 @@ function fmtTime(ts) {
 
 function renderBlockBox(b) {
   const txHtml = b.transactions.map(t => {
-    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address}`).join('<br/>');
+    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address} <button class="copy-btn" onclick="copyVal('${o.address}', this)">Copy</button>`).join('<br/>');
     return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid #243047;" class="mono">
       <b>${t.is_coinbase ? 'Coinbase Reward' : 'Transfer (' + t.algo + ')'}</b><br/>
-      TxID: ${t.txid}<br/>${outs}</div>`;
+      TxID: ${t.txid} <button class="copy-btn" onclick="copyVal('${t.txid}', this)">Copy</button><br/>${outs}</div>`;
   }).join('');
   return `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
-    <span class="mono" style="color:#8b949e;">Mined: ${fmtTime(b.timestamp)}<br/>Hash: ${b.hash} | Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
+    <span class="mono" style="color:#8b949e;word-break:break-all;">Mined: ${fmtTime(b.timestamp)}<br/>Hash: ${b.hash} <button class="copy-btn" onclick="copyVal('${b.hash}', this)">Copy</button><br/>Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
 }
 
 async function showPeers() {

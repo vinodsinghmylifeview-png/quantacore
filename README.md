@@ -21,6 +21,7 @@
 * **Downloads (Win64 & Android APK):** **https://github.com/vinodsinghmylifeview-png/quantacore/releases/latest**
 * **BitcoinTalk `[ANN]` Thread:** **https://bitcointalk.org/index.php?topic=5604744**
 * **Telegram Community:** **https://t.me/quantacore_qcr**
+* **Official X (Twitter):** **https://x.com/QuantaCore_QCR**
 
 ## Run a Volunteer Seed Node (1 Command)
 

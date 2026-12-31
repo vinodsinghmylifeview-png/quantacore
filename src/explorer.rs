@@ -1071,12 +1071,59 @@ fn render_index_html() -> String {
   .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 12px; color: #8b949e; }
   .ok { color: #56d364; } .err { color: #f85149; } .mono { font-family: ui-monospace, monospace; font-size: 12px; }
   .section-title { margin: 0 0 8px; font-size: 14px; color: #c9d1d9; }
+  .hero { background: linear-gradient(135deg, #111c33 0%, #0e1626 100%); border: 1px solid #284066; border-radius: 14px; padding: 18px 20px; margin-bottom: 18px; }
+  .hero-title { margin: 0 0 6px; font-size: 18px; font-weight: 700; color: #e6edf3; }
+  .hero-desc { margin: 0 0 12px; font-size: 13px; color: #9fb1c9; line-height: 1.5; max-width: 820px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
+  .badge { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #192844; border: 1px solid #2c4a7a; color: #7ce8ff; }
+  .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .step { display: block; text-decoration: none; color: #e6edf3; background: #0c121e; border: 1px solid #24344f; border-radius: 10px; padding: 12px 14px; transition: border-color .15s; }
+  .step:hover { border-color: #5ad2ff; }
+  .step-t { font-size: 13px; font-weight: 700; color: #5ad2ff; margin-bottom: 3px; }
+  .step-d { font-size: 12px; color: #8b949e; }
+  .hero-links { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; }
+  .hero-links a { color: #8b949e; text-decoration: none; }
+  .hero-links a:hover { color: #5ad2ff; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1><img src="/logo.svg" alt="QCR" style="width:34px;height:34px;border-radius:8px;" />QuantaCore (QCR) Block Explorer <a href="/wallet" style="margin-left:auto;font-size:13px;background:#1f6feb;color:#fff;text-decoration:none;padding:7px 13px;border-radius:8px;">Open Mobile Wallet &rarr;</a></h1>
   <div class="sub">Post-Quantum UTXO Ledger &bull; ML-DSA-65 (FIPS 204) &bull; SLH-DSA (FIPS 205) &bull; X25519 + ML-KEM-768 &bull; Argon2id PoW</div>
+
+  <div class="hero">
+    <div class="hero-title">What is QuantaCore (QCR)?</div>
+    <p class="hero-desc">An open-source, pure-Rust cryptocurrency built from Block #0 with NIST-standardized post-quantum security and fair CPU mining. No accounts, no signup, no premine &mdash; your keys stay on your device.</p>
+    <div class="badges">
+      <span class="badge">Zero Premine</span>
+      <span class="badge">Quantum-Safe (FIPS 204 / 205)</span>
+      <span class="badge">60s Blocks</span>
+      <span class="badge">CPU-Friendly (Argon2id)</span>
+      <span class="badge">Pure Rust</span>
+    </div>
+    <div class="steps">
+      <a class="step" href="https://github.com/vinodsinghmylifeview-png/quantacore/releases/latest" target="_blank" rel="noopener">
+        <div class="step-t">1. Download Win / Android App &rarr;</div>
+        <div class="step-d">Desktop GUI miner (Win64) &amp; native Android Wallet + Pool Miner APK</div>
+      </a>
+      <a class="step" href="/wallet">
+        <div class="step-t">2. Open Mobile Wallet &rarr;</div>
+        <div class="step-d">Non-custodial WASM wallet with 24-word seed &amp; QR send/receive</div>
+      </a>
+      <a class="step" href="https://pool.quantacore.live" target="_blank" rel="noopener">
+        <div class="step-t">3. Start Pool Mining &rarr;</div>
+        <div class="step-d">Combine PC &amp; mobile hashrate for proportional QCR share rewards</div>
+      </a>
+    </div>
+    <div class="hero-links">
+      <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/WHITEPAPER.md" target="_blank" rel="noopener">Whitepaper</a>
+      <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/SPEC.md" target="_blank" rel="noopener">Protocol Spec</a>
+      <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/SECURITY_AUDIT.md" target="_blank" rel="noopener">Security Audit</a>
+      <a href="https://github.com/vinodsinghmylifeview-png/quantacore" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://bitcointalk.org/index.php?topic=5604744" target="_blank" rel="noopener">BitcoinTalk [ANN]</a>
+      <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener">Telegram</a>
+    </div>
+  </div>
 
   <div class="cards">
     <div class="card"><div class="k">Network</div><div class="v" id="net">-</div></div>

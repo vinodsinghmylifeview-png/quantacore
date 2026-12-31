@@ -14,8 +14,12 @@
 - **Encrypted Wallets:** **Argon2id** KDF + **ChaCha20-Poly1305** AEAD + `zeroize` memory wiping
 - **Hard Supply Cap:** Fixed **10,000,000,000 QCR** (8 decimals, 60s target block time, 2,500 QCR initial reward, halving every 2,000,000 blocks)
 
-## Official Genesis Hashes, Seed Node & Live Explorer
+## Official Links, Genesis Hashes & Seed Node
 * **Live Block Explorer (HTTPS):** **https://quantacore.live**
+* **Mobile PWA Wallet (Android/iOS):** **https://quantacore.live/wallet**
+* **Mining Pool + Web Miner:** **https://pool.quantacore.live**
+* **Downloads (Win64 & Android APK):** **https://github.com/vinodsinghmylifeview-png/quantacore/releases/latest**
+* **BitcoinTalk `[ANN]` Thread:** **https://bitcointalk.org/index.php?topic=5604744**
 
 | Network | Genesis Block Hash (`Block #0`) | Official Seed Node |
 | :--- | :--- | :--- |

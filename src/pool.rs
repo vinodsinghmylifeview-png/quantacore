@@ -746,6 +746,9 @@ fn render_pool_html() -> String {
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 14px; }
   .card { background: #141b29; border: 1px solid #243047; border-radius: 12px; padding: 12px; margin-bottom: 12px; max-width: 100%; overflow: hidden; }
   .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 12px; color: #8b949e; }
+  .pager button { background: #212b3d; padding: 6px 12px; font-size: 12px; }
+  .pager button:disabled { opacity: 0.4; cursor: default; }
   .k { color: #8b949e; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
   .v { font-size: 15px; font-weight: 600; font-family: ui-monospace, monospace; }
   input { width: 100%; box-sizing: border-box; background: #0e1420; border: 1px solid #2a3954; color: #e6edf3; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, monospace; font-size: 13px; }
@@ -807,6 +810,11 @@ fn render_pool_html() -> String {
         <tbody id="payoutRows"><tr><td colspan="3">No payouts recorded yet.</td></tr></tbody>
       </table>
     </div>
+    <div class="pager">
+      <button id="payPrev" onclick="payPage(-1)">&larr; Newer</button>
+      <span id="payInfo">-</span>
+      <button id="payNext" onclick="payPage(1)">Older &rarr;</button>
+    </div>
   </div>
 
   <div class="card">
@@ -816,6 +824,11 @@ fn render_pool_html() -> String {
         <thead><tr><th>Height</th><th>Finder</th><th>Reward</th><th>Shares</th></tr></thead>
         <tbody id="blockRows"><tr><td colspan="4">No pool blocks found yet.</td></tr></tbody>
       </table>
+    </div>
+    <div class="pager">
+      <button id="blkPrev" onclick="blkPage(-1)">&larr; Newer</button>
+      <span id="blkInfo">-</span>
+      <button id="blkNext" onclick="blkPage(1)">Older &rarr;</button>
     </div>
   </div>
 </div>
@@ -829,6 +842,43 @@ let accepted = 0;
 let lastHps = 0;
 let owedQcr = '0.00000000';
 let nonceCursor = Math.floor(Math.random() * 1e9);
+const PAGE_SIZE = 10;
+let payOffset = 0;
+let blkOffset = 0;
+let allPayouts = [];
+let allBlocks = [];
+
+function renderPayouts() {
+  const total = allPayouts.length;
+  const slice = allPayouts.slice(payOffset, payOffset + PAGE_SIZE);
+  document.getElementById('payoutRows').innerHTML = slice.length
+    ? slice.map(p => `<tr><td>${p.address}</td><td class="ok">${p.amount_qcr}</td><td>${p.txid}</td></tr>`).join('')
+    : '<tr><td colspan="3">No payouts recorded yet.</td></tr>';
+  document.getElementById('payInfo').textContent = total ? `Showing ${payOffset+1}-${Math.min(payOffset+PAGE_SIZE, total)} of ${total}` : '0 payouts';
+  document.getElementById('payPrev').disabled = payOffset <= 0;
+  document.getElementById('payNext').disabled = payOffset + PAGE_SIZE >= total;
+}
+
+function renderBlocks() {
+  const total = allBlocks.length;
+  const slice = allBlocks.slice(blkOffset, blkOffset + PAGE_SIZE);
+  document.getElementById('blockRows').innerHTML = slice.length
+    ? slice.map(b => `<tr><td>#${b.height}</td><td>${b.finder}</td><td class="ok">${b.reward_qcr} QCR</td><td>${b.round_shares}</td></tr>`).join('')
+    : '<tr><td colspan="4">No pool blocks found yet.</td></tr>';
+  document.getElementById('blkInfo').textContent = total ? `Showing ${blkOffset+1}-${Math.min(blkOffset+PAGE_SIZE, total)} of ${total}` : '0 blocks';
+  document.getElementById('blkPrev').disabled = blkOffset <= 0;
+  document.getElementById('blkNext').disabled = blkOffset + PAGE_SIZE >= total;
+}
+
+window.payPage = function(dir) {
+  payOffset = Math.max(0, Math.min(payOffset + dir * PAGE_SIZE, Math.max(0, allPayouts.length - 1)));
+  renderPayouts();
+};
+
+window.blkPage = function(dir) {
+  blkOffset = Math.max(0, Math.min(blkOffset + dir * PAGE_SIZE, Math.max(0, allBlocks.length - 1)));
+  renderBlocks();
+};
 
 function short(s, n=16) { return s && s.length > n ? s.slice(0, n) + '...' : s; }
 function setLog(msg, cls='') {
@@ -853,12 +903,10 @@ async function refreshPool() {
     document.getElementById('minerRows').innerHTML = (d.miners || []).length
       ? d.miners.map(m => `<tr><td>${m.address}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${m.owed_qcr}</td><td class="ok">${m.paid_qcr || '0.00000000'}</td></tr>`).join('')
       : '<tr><td colspan="5">No shares submitted yet.</td></tr>';
-    document.getElementById('payoutRows').innerHTML = (d.recent_payouts || []).length
-      ? d.recent_payouts.map(p => `<tr><td>${p.address}</td><td class="ok">${p.amount_qcr}</td><td>${p.txid}</td></tr>`).join('')
-      : '<tr><td colspan="3">No payouts recorded yet.</td></tr>';
-    document.getElementById('blockRows').innerHTML = (d.recent_blocks || []).length
-      ? d.recent_blocks.map(b => `<tr><td>#${b.height}</td><td>${b.finder}</td><td class="ok">${b.reward_qcr} QCR</td><td>${b.round_shares}</td></tr>`).join('')
-      : '<tr><td colspan="4">No pool blocks found yet.</td></tr>';
+    allPayouts = d.recent_payouts || [];
+    allBlocks = d.recent_blocks || [];
+    renderPayouts();
+    renderBlocks();
   } catch {}
 }
 

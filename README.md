@@ -20,6 +20,7 @@
 * **Mining Pool + Web Miner:** **https://pool.quantacore.live**
 * **Downloads (Win64 & Android APK):** **https://github.com/vinodsinghmylifeview-png/quantacore/releases/latest**
 * **BitcoinTalk `[ANN]` Thread:** **https://bitcointalk.org/index.php?topic=5604744**
+* **Telegram Community:** **https://t.me/quantacore_qcr**
 
 ## Run a Volunteer Seed Node (1 Command)
 

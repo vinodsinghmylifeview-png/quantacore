@@ -21,6 +21,21 @@
 * **Downloads (Win64 & Android APK):** **https://github.com/vinodsinghmylifeview-png/quantacore/releases/latest**
 * **BitcoinTalk `[ANN]` Thread:** **https://bitcointalk.org/index.php?topic=5604744**
 
+## Run a Volunteer Seed Node (1 Command)
+
+Help decentralize QuantaCore (`QCR`) on any small Ubuntu 22.04 / 24.04 VPS (`1 vCPU / 1 GB RAM`, TCP port `9333` open):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vinodsinghmylifeview-png/quantacore/main/scripts/install-seed-node.sh | sudo bash
+```
+
+Or with **Docker**:
+
+```bash
+git clone https://github.com/vinodsinghmylifeview-png/quantacore.git && cd quantacore
+docker compose up -d --build
+```
+
 | Network | Genesis Block Hash (`Block #0`) | Official Seed Node |
 | :--- | :--- | :--- |
 | **`mainnet`** | `a69abe1ebd0b132cfcb0d8c50624297eff86be38c6280015605f23f386aa3b14` | `157.20.183.142:9333` |

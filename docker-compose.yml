@@ -1,0 +1,23 @@
+services:
+  quantacore-node:
+    build: .
+    container_name: quantacore-node
+    restart: unless-stopped
+    ports:
+      - "9333:9333"
+    volumes:
+      - qcr-data:/data
+    command:
+      - "node"
+      - "--data-dir"
+      - "/data"
+      - "--bind"
+      - "0.0.0.0:9333"
+      - "--peer"
+      - "157.20.183.142:9333"
+    # Optional: set your public IP so other peers can discover you
+    #   - "--advertise"
+    #   - "YOUR_PUBLIC_IP:9333"
+
+volumes:
+  qcr-data:

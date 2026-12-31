@@ -62,7 +62,8 @@ $tmpFile = Join-Path $env:TEMP ("qcr-batch-payout-" + [guid]::NewGuid().ToString
 try {
     # ConvertTo-Json wraps single object without array unless forced with @()
     $json = ConvertTo-Json -InputObject @($toPay) -Depth 3
-    $json | Out-File -FilePath $tmpFile -Encoding utf8
+    # Write UTF-8 WITHOUT BOM (PowerShell 5.1 Out-File -Encoding utf8 adds a BOM that breaks serde_json)
+    [System.IO.File]::WriteAllText($tmpFile, $json, (New-Object System.Text.UTF8Encoding($false)))
 
     # Run quantacore tx send-batch (prompts wallet password securely inside CLI)
     $output = & $Exe tx send-batch --wallet $Wallet --data-dir $DataDir --file $tmpFile --fee $FeeQcr --peer $Peer

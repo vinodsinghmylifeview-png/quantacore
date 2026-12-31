@@ -1060,6 +1060,9 @@ fn render_index_html() -> String {
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
   .wrap { max-width: 1380px; margin: 0 auto; padding: 20px; }
   .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .side-scroll { max-height: 300px; overflow-y: auto; border: 1px solid #243047; border-radius: 10px; }
+  .side-scroll table { border: 0; border-radius: 0; }
+  .side-scroll thead th { position: sticky; top: 0; z-index: 1; }
   h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 26px; display: flex; align-items: center; gap: 10px; }
   .sub { color: #8b949e; font-size: 13px; margin-bottom: 18px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 18px; }
@@ -1204,7 +1207,7 @@ fn render_index_html() -> String {
 
     <div>
       <h3 class="section-title">Top Miners Leaderboard</h3>
-      <div class="table-wrap">
+      <div class="table-wrap side-scroll">
         <table>
           <thead><tr><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
           <tbody id="miners"><tr><td colspan="3">Loading...</td></tr></tbody>
@@ -1212,7 +1215,7 @@ fn render_index_html() -> String {
       </div>
 
       <h3 class="section-title" style="margin-top:16px;">Rich List (Top Holders)</h3>
-      <div class="table-wrap">
+      <div class="table-wrap side-scroll">
         <table>
           <thead><tr><th>Address</th><th>Balance (QCR)</th><th>Share</th></tr></thead>
           <tbody id="richlist"><tr><td colspan="3">Loading...</td></tr></tbody>

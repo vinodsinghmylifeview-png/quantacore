@@ -42,7 +42,7 @@ docker compose up -d --build
 | **`mainnet`** | `a69abe1ebd0b132cfcb0d8c50624297eff86be38c6280015605f23f386aa3b14` | `157.20.183.142:9333` |
 | **`devnet`** | `775830bdde75e691c14878da2768e19c40623d0312a23be90b8dc9a9b0585970` | *(local)* |
 
-See [SPEC.md](SPEC.md) for full protocol and consensus details.
+See [WHITEPAPER.md](WHITEPAPER.md), [SPEC.md](SPEC.md), and [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for full protocol, tokenomics, and audit details.
 
 ## Quick Start (Windows PowerShell)
 

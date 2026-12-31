@@ -740,7 +740,7 @@ fn render_pool_html() -> String {
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { margin: 0; max-width: 100%; overflow-x: hidden; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 14px; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 14px; }
   h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 22px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .sub { color: #8b949e; font-size: 12px; margin-bottom: 14px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 14px; }
@@ -851,13 +851,13 @@ async function refreshPool() {
     document.getElementById('pFee').textContent = d.fee_pct.toFixed(1) + '%';
     document.getElementById('pFactor').textContent = d.share_factor + 'x easy';
     document.getElementById('minerRows').innerHTML = (d.miners || []).length
-      ? d.miners.map(m => `<tr><td>${short(m.address, 18)}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${m.owed_qcr}</td><td class="ok">${m.paid_qcr || '0.00000000'}</td></tr>`).join('')
+      ? d.miners.map(m => `<tr><td>${m.address}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${m.owed_qcr}</td><td class="ok">${m.paid_qcr || '0.00000000'}</td></tr>`).join('')
       : '<tr><td colspan="5">No shares submitted yet.</td></tr>';
     document.getElementById('payoutRows').innerHTML = (d.recent_payouts || []).length
-      ? d.recent_payouts.map(p => `<tr><td>${short(p.address, 18)}</td><td class="ok">${p.amount_qcr}</td><td>${short(p.txid, 22)}</td></tr>`).join('')
+      ? d.recent_payouts.map(p => `<tr><td>${p.address}</td><td class="ok">${p.amount_qcr}</td><td>${p.txid}</td></tr>`).join('')
       : '<tr><td colspan="3">No payouts recorded yet.</td></tr>';
     document.getElementById('blockRows').innerHTML = (d.recent_blocks || []).length
-      ? d.recent_blocks.map(b => `<tr><td>#${b.height}</td><td>${short(b.finder, 18)}</td><td class="ok">${b.reward_qcr} QCR</td><td>${b.round_shares}</td></tr>`).join('')
+      ? d.recent_blocks.map(b => `<tr><td>#${b.height}</td><td>${b.finder}</td><td class="ok">${b.reward_qcr} QCR</td><td>${b.round_shares}</td></tr>`).join('')
       : '<tr><td colspan="4">No pool blocks found yet.</td></tr>';
   } catch {}
 }

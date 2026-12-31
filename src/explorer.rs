@@ -1046,7 +1046,8 @@ fn render_index_html() -> String {
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0f17; color: #e6edf3; }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px; }
+  .wrap { max-width: 1380px; margin: 0 auto; padding: 20px; }
+  .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   h1 { margin: 0 0 4px; color: #5ad2ff; font-size: 26px; display: flex; align-items: center; gap: 10px; }
   .sub { color: #8b949e; font-size: 13px; margin-bottom: 18px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 18px; }
@@ -1059,7 +1060,7 @@ fn render_index_html() -> String {
   button:hover { background: #388bfd; }
   button.sec { background: #212b3d; }
   button:disabled { opacity: 0.4; cursor: default; }
-  .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .grid2 { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
   .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
   @media (max-width: 860px) { .grid2, .charts { grid-template-columns: 1fr; } }
   svg.chart { width: 100%; height: 120px; display: block; margin-top: 6px; }
@@ -1109,10 +1110,12 @@ fn render_index_html() -> String {
   <div class="grid2">
     <div>
       <h3 class="section-title">Blocks (click any row for transaction details)</h3>
-      <table>
-        <thead><tr><th>Height</th><th>Txs</th><th>Bits</th><th>Hash</th></tr></thead>
-        <tbody id="blocks"><tr><td colspan="4">Loading blocks...</td></tr></tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Height</th><th>Txs</th><th>Bits</th><th>Hash</th></tr></thead>
+          <tbody id="blocks"><tr><td colspan="4">Loading blocks...</td></tr></tbody>
+        </table>
+      </div>
       <div class="pager">
         <button class="sec" id="prevBtn" onclick="page(-1)">&larr; Newer</button>
         <span id="pageInfo">Page 1</span>
@@ -1122,16 +1125,20 @@ fn render_index_html() -> String {
 
     <div>
       <h3 class="section-title">Top Miners Leaderboard</h3>
-      <table>
-        <thead><tr><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
-        <tbody id="miners"><tr><td colspan="3">Loading...</td></tr></tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
+          <tbody id="miners"><tr><td colspan="3">Loading...</td></tr></tbody>
+        </table>
+      </div>
 
       <h3 class="section-title" style="margin-top:16px;">Rich List (Top Holders)</h3>
-      <table>
-        <thead><tr><th>Address</th><th>Balance (QCR)</th><th>Share</th></tr></thead>
-        <tbody id="richlist"><tr><td colspan="3">Loading...</td></tr></tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Address</th><th>Balance (QCR)</th><th>Share</th></tr></thead>
+          <tbody id="richlist"><tr><td colspan="3">Loading...</td></tr></tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>
@@ -1179,18 +1186,18 @@ async function refresh() {
     document.getElementById('hrChart').innerHTML = renderSvgLine(ch.points || [], 'est_hps', '#56d364', 0);
     totalBlocks = blks.total || 0;
     document.getElementById('blocks').innerHTML = (blks.blocks || []).map(b =>
-      `<tr style="cursor:pointer" onclick="showBlock(${b.height})"><td>#${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td>${short(b.hash, 22)}</td></tr>`
+      `<tr style="cursor:pointer" onclick="showBlock(${b.height})"><td>#${b.height}</td><td>${b.tx_count}</td><td>${b.bits}</td><td style="word-break:break-all;">${b.hash}</td></tr>`
     ).join('');
     document.getElementById('pageInfo').textContent = `Showing ${offset+1}-${Math.min(offset+limit,totalBlocks)} of ${totalBlocks}`;
     document.getElementById('prevBtn').disabled = offset <= 0;
     document.getElementById('nextBtn').disabled = offset + limit >= totalBlocks;
 
     document.getElementById('miners').innerHTML = mns.length ? mns.map(m =>
-      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${m.address}';doSearch()"><td>${short(m.address, 14)}</td><td>${m.blocks}</td><td>${m.share_pct}%</td></tr>`
+      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${m.address}';doSearch()"><td style="word-break:break-all;">${m.address}</td><td>${m.blocks}</td><td>${m.share_pct}%</td></tr>`
     ).join('') : '<tr><td colspan="3">No mined blocks yet</td></tr>';
 
     document.getElementById('richlist').innerHTML = rl.length ? rl.map(h =>
-      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${h.address}';doSearch()"><td>${short(h.address, 14)}</td><td>${h.balance_qcr.split('.')[0]}</td><td>${h.share_pct}%</td></tr>`
+      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${h.address}';doSearch()"><td style="word-break:break-all;">${h.address}</td><td>${h.balance_qcr.split('.')[0]}</td><td>${h.share_pct}%</td></tr>`
     ).join('') : '<tr><td colspan="3">No holders yet</td></tr>';
   } catch (e) { console.error(e); }
 }

@@ -266,6 +266,23 @@ enum TxAction {
         #[arg(long = "peer")]
         peers: Vec<String>,
     },
+    /// Pay multiple recipients in a **single** multi-output signed transaction (pool batch payout).
+    SendBatch {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// JSON file containing an array of `{ "to": "qcr1...", "amount_qcr": "123.45" }` entries.
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = "0.01")]
+        fee: String,
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional peer node address(es) to broadcast the signed batch transaction to.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -593,6 +610,60 @@ fn main() -> Result<()> {
                     }
                 }
                 println!("Run `quantacore mine --wallet <miner_wallet> --data-dir {}` to confirm it.", data_dir.display());
+            }
+            TxAction::SendBatch {
+                wallet,
+                file,
+                fee,
+                data_dir,
+                password,
+                peers,
+            } => {
+                #[derive(serde::Deserialize)]
+                struct BatchRecipient {
+                    to: String,
+                    amount_qcr: String,
+                }
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("failed to read batch file {}", file.display()))?;
+                let entries: Vec<BatchRecipient> = serde_json::from_str(&raw)
+                    .context("invalid batch JSON (expected array of {to, amount_qcr})")?;
+                if entries.is_empty() {
+                    bail!("batch file contains no recipients");
+                }
+                let mut recipients = Vec::with_capacity(entries.len());
+                let mut total_amt = 0u64;
+                for e in &entries {
+                    let addr = Address::decode(&e.to)?;
+                    let amt = parse_qcr(&e.amount_qcr).map_err(|err| anyhow::anyhow!(err))?;
+                    total_amt = total_amt
+                        .checked_add(amt)
+                        .ok_or_else(|| anyhow::anyhow!("batch amount overflow"))?;
+                    recipients.push((addr, amt));
+                }
+                let fee_quanta = parse_qcr(&fee).map_err(|e| anyhow::anyhow!(e))?;
+                let pw = match password {
+                    Some(p) => p,
+                    None => prompt_password("Wallet password: ")?,
+                };
+                let unlocked = Wallet::load_encrypted(&wallet, &pw)?;
+                let mut chain = Blockchain::load(&data_dir, None)?;
+                let txid =
+                    chain.create_and_submit_batch_tx(&unlocked, &recipients, fee_quanta)?;
+                println!("Batch signed and submitted ({} recipients)!", recipients.len());
+                println!("TxID   : {}", hex::encode(txid));
+                println!("Total  : {} {COIN_TICKER}", format_qcr(total_amt));
+                println!("Fee    : {} {COIN_TICKER}", format_qcr(fee_quanta));
+                if !peers.is_empty() {
+                    if let Some(tx) = chain.mempool.iter().find(|t| t.txid() == txid) {
+                        for (peer, outcome) in broadcast_tx(&peers, chain.network, tx) {
+                            match outcome {
+                                Ok(()) => println!("  -> broadcast tx to {peer}: OK"),
+                                Err(e) => eprintln!("  -> broadcast tx to {peer} failed: {e}"),
+                            }
+                        }
+                    }
+                }
             }
         },
 

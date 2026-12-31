@@ -448,7 +448,7 @@ impl Blockchain {
         bal
     }
 
-    /// Creates, signs (ML-DSA-65), validates, and adds a payment transaction to the mempool.
+    /// Creates, signs (ML-DSA-65 / SLH-DSA), validates, and adds a single-recipient transfer.
     pub fn create_and_submit_tx(
         &mut self,
         wallet: &Wallet,
@@ -456,8 +456,29 @@ impl Blockchain {
         amount: u64,
         fee: u64,
     ) -> Result<Hash32, ChainError> {
+        self.create_and_submit_batch_tx(wallet, &[(to, amount)], fee)
+    }
+
+    /// Creates, signs, validates, and submits a **multi-output batch payment** transaction
+    /// (ideal for paying multiple Mining Pool miners in a single transaction with minimal fee).
+    pub fn create_and_submit_batch_tx(
+        &mut self,
+        wallet: &Wallet,
+        recipients: &[(Address, u64)],
+        fee: u64,
+    ) -> Result<Hash32, ChainError> {
+        if recipients.is_empty() {
+            return Err(ChainError::Tx(TxError::NoOutputs));
+        }
         let sender = wallet.address();
-        let target_total = amount.checked_add(fee).ok_or(ChainError::Overflow)?;
+        let mut total_out = 0u64;
+        for &(_, amt) in recipients {
+            if amt == 0 {
+                return Err(ChainError::Tx(TxError::ZeroOutput));
+            }
+            total_out = total_out.checked_add(amt).ok_or(ChainError::Overflow)?;
+        }
+        let target_total = total_out.checked_add(fee).ok_or(ChainError::Overflow)?;
         let next_height = self.height() + 1;
         let maturity = self.network.coinbase_maturity();
 
@@ -469,7 +490,7 @@ impl Blockchain {
             }
         }
 
-        // Gather spendable UTXOs owned by sender (deterministic sort by outpoint).
+        // Gather spendable UTXOs owned by sender (largest-first minimizes post-quantum input count).
         let mut candidates: Vec<(OutPoint, &UtxoEntry)> = self
             .utxos
             .iter()
@@ -482,9 +503,9 @@ impl Blockchain {
             .map(|(op, e)| (*op, e))
             .collect();
         candidates.sort_by(|a, b| {
-            a.1.output
+            b.1.output
                 .amount
-                .cmp(&b.1.output.amount)
+                .cmp(&a.1.output.amount)
                 .then_with(|| a.0.txid.cmp(&b.0.txid))
         });
 
@@ -515,7 +536,10 @@ impl Blockchain {
             })
             .collect();
 
-        let mut outputs = vec![TxOutput::to_address(amount, to)];
+        let mut outputs: Vec<TxOutput> = recipients
+            .iter()
+            .map(|&(addr, amt)| TxOutput::to_address(amt, addr))
+            .collect();
         let change = gathered - target_total;
         if change > 0 {
             outputs.push(TxOutput::to_address(change, sender));

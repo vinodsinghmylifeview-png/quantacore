@@ -317,6 +317,19 @@ pub fn sync_mempool_from_peer(chain: &mut Blockchain, addr: &str) -> Result<usiz
 ///
 /// Returns `(blocks_synced_or_reorged, did_reorg)`.
 pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool), P2pError> {
+    sync_from_peer_with_progress(chain, addr, |_, _| {})
+}
+
+/// Same as [`sync_from_peer`] but invokes `on_progress(current_height, target_height)`
+/// as blocks are downloaded and imported so GUIs can render live progress bars.
+pub fn sync_from_peer_with_progress<F>(
+    chain: &mut Blockchain,
+    addr: &str,
+    mut on_progress: F,
+) -> Result<(u64, bool), P2pError>
+where
+    F: FnMut(u64, u64),
+{
     let mut ch = connect_secure(addr, chain.network)?;
     ch.send_msg(&WireMessage::GetStatus)?;
     let peer_status = match ch.recv_msg::<WireMessage>()? {
@@ -371,7 +384,12 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
         }
         for block in batch {
             match chain.add_block(block) {
-                Ok(()) => synced += 1,
+                Ok(()) => {
+                    synced += 1;
+                    if synced % 10 == 0 || chain.height() == peer_status.height {
+                        on_progress(chain.height(), peer_status.height);
+                    }
+                }
                 Err(ChainError::BadPrevHash) => {
                     fork_detected = true;
                     break;
@@ -420,6 +438,7 @@ pub fn sync_from_peer(chain: &mut Blockchain, addr: &str) -> Result<(u64, bool),
         }
         next_h += batch.len() as u64;
         candidate.extend(batch);
+        on_progress(next_h.min(peer_status.height), peer_status.height);
     }
 
     let candidate_len = candidate.len() as u64;

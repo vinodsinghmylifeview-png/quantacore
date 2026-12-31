@@ -10,8 +10,8 @@ use quantacore::chain::Blockchain;
 use quantacore::crypto::{algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
 use quantacore::miner::mine_block_cancellable;
 use quantacore::p2p::{
-    broadcast_block, broadcast_tx, run_node, sync_from_peer, sync_mempool_from_peer,
-    verify_any_peer_and_sync,
+    broadcast_block, broadcast_tx, run_node, sync_from_peer, sync_from_peer_with_progress,
+    sync_mempool_from_peer, verify_any_peer_and_sync,
 };
 use quantacore::params::{
     format_qcr, parse_qcr, Network, COIN_NAME, COIN_TICKER, DEFAULT_MAINNET_SEEDS,
@@ -59,6 +59,11 @@ enum MinerEvent {
     WaitingRetry(bool),
     Log(String),
     Stopped,
+}
+
+enum SyncEvent {
+    Progress { current: u64, target: u64 },
+    Done { message: String, ok: bool },
 }
 
 fn format_unix_utc(ts: u64) -> String {
@@ -135,6 +140,12 @@ struct QuantaCoreApp {
     blocks_mined_session: u64,
     last_hashrate: f64,
 
+    // Background Sync Peer state
+    syncing: bool,
+    sync_current: u64,
+    sync_target: u64,
+    sync_rx: Option<Receiver<SyncEvent>>,
+
     // Log console
     logs: Vec<String>,
 }
@@ -190,6 +201,10 @@ impl Default for QuantaCoreApp {
             miner_rx: None,
             blocks_mined_session: 0,
             last_hashrate: 0.0,
+            syncing: false,
+            sync_current: 0,
+            sync_target: 0,
+            sync_rx: None,
             logs: vec![format!(
                 "Welcome to {COIN_NAME} ({COIN_TICKER}) — ML-DSA-65 | X25519 + ML-KEM-768 | Argon2id PoW | redb"
             )],
@@ -425,28 +440,83 @@ impl QuantaCoreApp {
     }
 
     fn sync_peer(&mut self) {
+        if self.syncing {
+            return;
+        }
         let peer = self.peer_addr.trim().to_string();
         if peer.is_empty() {
-            self.log("Error: enter a peer address (e.g. 127.0.0.1:9333) to sync.");
+            self.log("Error: enter a peer address (e.g. 157.20.183.142:9333) to sync.");
             return;
         }
         let data_p = PathBuf::from(&self.data_dir);
-        match Blockchain::load(&data_p, None) {
-            Ok(mut chain) => match sync_from_peer(&mut chain, &peer) {
-                Ok((n, true)) => {
-                    self.log(format!(
-                        "Reorganized onto heavier chain from {peer} ({n} blocks, height={}).",
-                        chain.height()
-                    ));
-                    self.refresh_status();
+        let (tx, rx): (Sender<SyncEvent>, Receiver<SyncEvent>) = channel();
+        self.sync_rx = Some(rx);
+        self.syncing = true;
+        self.sync_current = self.chain_height;
+        self.sync_target = 0;
+        self.log(format!("Syncing from {peer} in background..."));
+
+        std::thread::spawn(move || {
+            let outcome = Blockchain::load(&data_p, None).map_err(|e| format!("Load chain error: {e}")).and_then(|mut chain| {
+                let tx_prog = tx.clone();
+                sync_from_peer_with_progress(&mut chain, &peer, move |current, target| {
+                    let _ = tx_prog.send(SyncEvent::Progress { current, target });
+                })
+                .map(|(n, reorged)| {
+                    if reorged {
+                        format!(
+                            "Reorganized onto heavier chain from {peer} ({n} blocks, height={}).",
+                            chain.height()
+                        )
+                    } else {
+                        format!(
+                            "Synced {n} block(s) from {peer} (height={}).",
+                            chain.height()
+                        )
+                    }
+                })
+                .map_err(|e| format!("Sync failed: {e}"))
+            });
+            match outcome {
+                Ok(message) => {
+                    let _ = tx.send(SyncEvent::Done { message, ok: true });
                 }
-                Ok((n, false)) => {
-                    self.log(format!("Synced {n} block(s) from {peer}."));
-                    self.refresh_status();
+                Err(message) => {
+                    let _ = tx.send(SyncEvent::Done { message, ok: false });
                 }
-                Err(e) => self.log(format!("Sync failed: {e}")),
-            },
-            Err(e) => self.log(format!("Load chain error: {e}")),
+            }
+        });
+    }
+
+    fn poll_sync_events(&mut self) {
+        let mut finished = false;
+        let mut refresh = false;
+        let mut events = Vec::new();
+        if let Some(rx) = &self.sync_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                SyncEvent::Progress { current, target } => {
+                    self.sync_current = current;
+                    self.sync_target = target;
+                    self.chain_height = current;
+                }
+                SyncEvent::Done { message, ok } => {
+                    self.log(message);
+                    finished = true;
+                    refresh = ok;
+                }
+            }
+        }
+        if finished {
+            self.syncing = false;
+            self.sync_rx = None;
+            if refresh {
+                self.refresh_status();
+            }
         }
     }
 
@@ -895,8 +965,9 @@ impl QuantaCoreApp {
 impl eframe::App for QuantaCoreApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_miner_events();
-        if self.mining {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        self.poll_sync_events();
+        if self.mining || self.syncing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
 
         egui::TopBottomPanel::top("header_bar").show(ctx, |ui| {
@@ -1038,7 +1109,9 @@ impl eframe::App for QuantaCoreApp {
                         if ui.button("Verify Chain").clicked() {
                             self.verify_chain();
                         }
-                        if ui.button("Sync Peer").clicked() {
+                        if self.syncing {
+                            ui.add_enabled(false, egui::Button::new("Syncing..."));
+                        } else if ui.button("Sync Peer").clicked() {
                             self.sync_peer();
                         }
                         if self.node_running {
@@ -1059,6 +1132,25 @@ impl eframe::App for QuantaCoreApp {
                             self.start_local_node();
                         }
                     });
+                    if self.syncing {
+                        ui.add_space(6.0);
+                        let frac = if self.sync_target > 0 {
+                            (self.sync_current as f32 / self.sync_target as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let text = if self.sync_target > 0 {
+                            format!(
+                                "Syncing: {} / {} blocks ({:.1}%)",
+                                self.sync_current,
+                                self.sync_target,
+                                frac * 100.0
+                            )
+                        } else {
+                            "Connecting to peer...".to_string()
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                    }
                 });
 
                 ui.add_space(8.0);

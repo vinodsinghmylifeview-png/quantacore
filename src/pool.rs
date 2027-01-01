@@ -568,10 +568,12 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
         "/api/pool/status" => {
             let guard = rt.lock().unwrap();
             let total_round: u64 = guard.state.round_shares.values().sum();
+            let pool_addr_str = guard.pool_address.encode();
             let mut miners: Vec<serde_json::Value> = guard
                 .state
                 .total_shares
                 .iter()
+                .filter(|(addr, _)| *addr != &pool_addr_str)
                 .map(|(addr, &tot)| {
                     serde_json::json!({
                         "address": addr,

@@ -176,6 +176,13 @@
         <input id="sendFee" type="number" step="any" value="0.01" />
         <button id="sendBtn" onclick="doSend()">Sign &amp; Send QCR</button>
         <div id="sendMsg" class="msg hidden"></div>
+        <div id="sendShareRow" class="row hidden" style="margin-top:8px;">
+          <button class="sec" style="margin:0;" type="button" onclick="shareLastTx()">Share Receipt</button>
+          <button class="sec" style="margin:0;" type="button" onclick="copyLastTxLink()">Copy Proof Link</button>
+        </div>
+        <div id="sendVerifyWrap" class="hidden" style="margin-top:8px;text-align:center;">
+          <a id="sendVerifyLink" href="#" target="_blank" rel="noopener" style="color:#5ad2ff;font-size:12px;text-decoration:none;">Verify on QuantaCore Explorer &rarr;</a>
+        </div>
       </div>
     </div>
 
@@ -185,7 +192,10 @@
         <div class="k">Your QuantaCore Address</div>
         <div id="recvQr" style="display:inline-block;background:#fff;padding:12px;border-radius:12px;margin:10px auto;"></div>
         <div id="recvAddr" class="mono" style="margin:10px 0;padding:12px;background:#0e1420;border:1px solid #243047;border-radius:10px;color:#5ad2ff;text-align:left;"></div>
-        <button onclick="copyText(walletState.address, 'recvMsg', 'Address copied!')">Copy Address</button>
+        <div class="row">
+          <button style="margin:0;" onclick="copyText(walletState.address, 'recvMsg', 'Address copied!')">Copy Address</button>
+          <button class="sec" style="margin:0;" type="button" onclick="shareMyAddress()">Share</button>
+        </div>
         <div id="recvMsg" class="msg hidden" style="text-align:left;"></div>
       </div>
     </div>
@@ -231,6 +241,7 @@ const STORAGE_KEY = 'qcr_encrypted_wallet_v1';
 window.walletState = null; // { address, algo_id, algo_name, wallet_json }
 window.currentMnemonic = '';
 let cachedUtxos = [];
+let lastSentTx = null; // { txid, amount_qcr, to }
 
 function showMsg(id, text, cls = '') {
   const el = document.getElementById(id);
@@ -252,6 +263,32 @@ window.copyText = async function(text, msgId, okText) {
   } catch {
     showMsg(msgId, 'Copy manually:\n' + text, 'warn');
   }
+};
+
+window.shareLastTx = async function() {
+  if (!lastSentTx) return;
+  const url = `https://quantacore.live/?tx=${encodeURIComponent(lastSentTx.txid)}`;
+  const text = `Sent ${lastSentTx.amount_qcr} QCR via Quantum-Safe ML-DSA-65 on QuantaCore!\nTxID: ${lastSentTx.txid}\nVerify: ${url}`;
+  if (navigator.share) {
+    try { await navigator.share({ title: 'QuantaCore (QCR) Receipt', text, url }); return; } catch {}
+  }
+  window.copyText(text, 'sendMsg', 'Receipt copied! Paste into WhatsApp / Telegram / X.');
+};
+
+window.copyLastTxLink = function() {
+  if (!lastSentTx) return;
+  window.copyText(`https://quantacore.live/?tx=${encodeURIComponent(lastSentTx.txid)}`, 'sendMsg', 'Proof link copied!');
+};
+
+window.shareMyAddress = async function() {
+  if (!window.walletState) return;
+  const addr = window.walletState.address;
+  const url = `https://quantacore.live/?addr=${encodeURIComponent(addr)}`;
+  const text = `Send me quantum-safe QuantaCore (QCR)!\nAddress: ${addr}`;
+  if (navigator.share) {
+    try { await navigator.share({ title: 'My QuantaCore (QCR) Address', text, url }); return; } catch {}
+  }
+  window.copyText(addr, 'recvMsg', 'Address copied!');
 };
 
 window.switchTab = function(tab) {
@@ -446,7 +483,7 @@ window.refreshBalance = async function() {
       const a = await addrResp.json();
       const hist = (a.history || []).slice(0, 15);
       document.getElementById('histList').innerHTML = hist.length
-        ? hist.map(h => `<div class="hist-item"><div><b>${h.is_coinbase ? 'Mined' : 'Received'}</b> <span style="color:#8b949e;">#${h.height} (${h.confirmations} conf)</span></div><div class="ok mono">+${h.received_qcr}</div></div>`).join('')
+        ? hist.map(h => `<a href="https://quantacore.live/?tx=${encodeURIComponent(h.txid)}" target="_blank" rel="noopener" class="hist-item" style="text-decoration:none;color:inherit;"><div><b>${h.is_coinbase ? 'Mined' : 'Received'}</b> <span style="color:#8b949e;">#${h.height} (${h.confirmations} conf)</span></div><div class="ok mono">+${h.received_qcr}</div></a>`).join('')
         : 'No incoming transactions yet.';
     }
   } catch (e) {
@@ -461,6 +498,9 @@ window.doSend = async function() {
   if (!to || !amt || !fee) { showMsg('sendMsg', 'Fill recipient, amount, and fee.', 'err'); return; }
   const btn = document.getElementById('sendBtn');
   btn.disabled = true;
+  lastSentTx = null;
+  document.getElementById('sendShareRow').classList.add('hidden');
+  document.getElementById('sendVerifyWrap').classList.add('hidden');
   try {
     showMsg('sendMsg', 'Fetching latest UTXOs...', 'warn');
     await window.refreshBalance();
@@ -480,7 +520,11 @@ window.doSend = async function() {
     });
     const out = await r.json();
     if (!r.ok) throw new Error(out.error || 'Broadcast failed');
+    lastSentTx = { txid: out.txid, amount_qcr: signed.amount_qcr, to };
     showMsg('sendMsg', `Sent ${signed.amount_qcr} QCR!\nFee: ${signed.fee_qcr} QCR | Change: ${signed.change_qcr} QCR\nInputs: ${signed.inputs_used} (${(signed.size_bytes/1024).toFixed(1)} KB)\nTxID: ${out.txid}`, 'ok');
+    document.getElementById('sendVerifyLink').href = `https://quantacore.live/?tx=${encodeURIComponent(out.txid)}`;
+    document.getElementById('sendShareRow').classList.remove('hidden');
+    document.getElementById('sendVerifyWrap').classList.remove('hidden');
     document.getElementById('sendAmt').value = '';
     setTimeout(refreshBalance, 1500);
   } catch (e) {

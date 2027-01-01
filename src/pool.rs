@@ -1041,6 +1041,226 @@ setInterval(refreshPool, 5000);
 </html>"##.to_string()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct PoolWorkResp {
+    job_id: u64,
+    height: u64,
+    network_id: u8,
+    header_hex: String,
+    share_bits: u32,
+}
+
+fn http_get_json(url: &str) -> Result<String, String> {
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "--max-time", "10", "-f", url])
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("invalid UTF-8: {e}"))
+}
+
+fn http_post_json(url: &str, body: &str) -> Result<(u16, String), String> {
+    let out = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "15",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            body,
+            "-w",
+            "\n%{http_code}",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let text = String::from_utf8(out.stdout).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    if let Some((resp_body, code_str)) = text.rsplit_once('\n') {
+        let code = code_str.trim().parse::<u16>().unwrap_or(500);
+        Ok((code, resp_body.to_string()))
+    } else {
+        Ok((200, text))
+    }
+}
+
+/// Runs a headless, multi-threaded CLI pool miner (`quantacore pool-mine`).
+/// Auto-reconnects on network errors and switches jobs immediately when a new block arrives.
+pub fn run_pool_miner(
+    pool_url: &str,
+    address: &str,
+    threads: Option<usize>,
+) -> std::io::Result<()> {
+    use rand_core::{OsRng, RngCore};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let addr = Address::decode(address.trim()).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid qcr1 address: {e}"),
+        )
+    })?;
+    let addr_str = addr.encode();
+    let base = pool_url.trim().trim_end_matches('/').to_string();
+    let work_url = format!("{base}/api/pool/work");
+    let submit_url = format!("{base}/api/pool/submit");
+
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        / 2;
+    let workers = threads.unwrap_or(default_threads.max(1)).max(1);
+
+    println!("=== QuantaCore ({COIN_TICKER}) Headless CLI Pool Miner ===");
+    println!("Pool URL : {base}");
+    println!("Address  : {addr_str}");
+    println!("Threads  : {workers}");
+    println!("Status   : Connecting (press Ctrl+C to stop)...");
+
+    let current_job: Arc<Mutex<Option<(PoolWorkResp, Vec<u8>, Network)>>> =
+        Arc::new(Mutex::new(None));
+    let hashes = Arc::new(AtomicU64::new(0));
+    let accepted = Arc::new(AtomicU64::new(0));
+    let blocks = Arc::new(AtomicU64::new(0));
+    let last_owed = Arc::new(Mutex::new("0.00000000".to_string()));
+
+    // Job poller thread (auto-reconnects & refreshes every 2s).
+    {
+        let job_ref = Arc::clone(&current_job);
+        let poll_url = work_url.clone();
+        std::thread::spawn(move || {
+            let mut last_warn = std::time::Instant::now() - Duration::from_secs(60);
+            loop {
+                match http_get_json(&poll_url) {
+                    Ok(body) => match serde_json::from_str::<PoolWorkResp>(&body) {
+                        Ok(w) => {
+                            if let Ok(hdr) = hex::decode(&w.header_hex) {
+                                if hdr.len() == 96 {
+                                    let net = if w.network_id == Network::Mainnet.id_byte() {
+                                        Network::Mainnet
+                                    } else {
+                                        Network::Devnet
+                                    };
+                                    let mut guard = job_ref.lock().unwrap();
+                                    let changed = guard
+                                        .as_ref()
+                                        .map(|(old, _, _)| old.job_id != w.job_id)
+                                        .unwrap_or(true);
+                                    if changed {
+                                        *guard = Some((w, hdr, net));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if last_warn.elapsed() > Duration::from_secs(15) => {
+                            eprintln!("Pool work parse error: {e}");
+                            last_warn = std::time::Instant::now();
+                        }
+                        _ => {}
+                    },
+                    Err(e) if last_warn.elapsed() > Duration::from_secs(15) => {
+                        eprintln!("Pool unreachable ({e}); retrying...");
+                        last_warn = std::time::Instant::now();
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
+
+    // Worker threads
+    for tid in 0..workers {
+        let job_ref = Arc::clone(&current_job);
+        let hashes_ref = Arc::clone(&hashes);
+        let acc_ref = Arc::clone(&accepted);
+        let blk_ref = Arc::clone(&blocks);
+        let owed_ref = Arc::clone(&last_owed);
+        let sub_url = submit_url.clone();
+        let addr_copy = addr_str.clone();
+        let mut nonce = OsRng.next_u64() ^ ((tid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+
+        std::thread::spawn(move || loop {
+            let snap = { job_ref.lock().unwrap().clone() };
+            let Some((job, mut hdr, net)) = snap else {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            hdr[88..96].copy_from_slice(&nonce.to_le_bytes());
+            let h = pow_hash(&hdr, net);
+            hashes_ref.fetch_add(1, Ordering::Relaxed);
+
+            if hash_meets_target(&h, job.share_bits) {
+                let payload = serde_json::json!({
+                    "job_id": job.job_id,
+                    "nonce": nonce,
+                    "address": addr_copy
+                })
+                .to_string();
+                match http_post_json(&sub_url, &payload) {
+                    Ok((200, body)) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                            if v["accepted"].as_bool().unwrap_or(false) {
+                                acc_ref.fetch_add(1, Ordering::Relaxed);
+                                if let Some(o) = v["my_owed_qcr"].as_str() {
+                                    *owed_ref.lock().unwrap() = o.to_string();
+                                }
+                                if v["is_block"].as_bool().unwrap_or(false) {
+                                    blk_ref.fetch_add(1, Ordering::Relaxed);
+                                    println!(
+                                        "*** BLOCK #{} FOUND! Owed: {} QCR ***",
+                                        v["block_height"].as_u64().unwrap_or(job.height),
+                                        v["my_owed_qcr"].as_str().unwrap_or("?")
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok((code, body)) => {
+                        eprintln!("Share rejected (HTTP {code}): {body}");
+                    }
+                    Err(e) => {
+                        eprintln!("Share submit error: {e}");
+                    }
+                }
+            }
+            nonce = nonce.wrapping_add(1);
+        });
+    }
+
+    // Main stats reporter loop (every 5s)
+    let mut prev_hashes = 0u64;
+    let mut prev_t = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let dt = prev_t.elapsed().as_secs_f64().max(0.1);
+        let cur = hashes.load(Ordering::Relaxed);
+        let hps = cur.saturating_sub(prev_hashes) as f64 / dt;
+        prev_hashes = cur;
+        prev_t = std::time::Instant::now();
+
+        let h = current_job
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(j, _, _)| j.height)
+            .unwrap_or(0);
+        let owed = last_owed.lock().unwrap().clone();
+        println!(
+            "[Pool] Height #{h} | {hps:.2} H/s | Accepted: {} | Blocks: {} | Owed: {owed} QCR",
+            accepted.load(Ordering::Relaxed),
+            blocks.load(Ordering::Relaxed)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::easier_bits;

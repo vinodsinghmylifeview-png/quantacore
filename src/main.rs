@@ -160,6 +160,18 @@ enum Commands {
         #[arg(long)]
         admin_token: Option<String>,
     },
+    /// Mine QCR on a remote HTTP/HTTPS mining pool (headless 24x7 CLI, no browser needed).
+    PoolMine {
+        /// Pool base URL (e.g. `https://pool.quantacore.live`).
+        #[arg(long, default_value = "https://pool.quantacore.live")]
+        pool: String,
+        /// Your `qcr1...` payout wallet address.
+        #[arg(long)]
+        address: String,
+        /// Number of CPU worker threads (defaults to half of logical cores, min 1).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -798,6 +810,14 @@ fn main() -> Result<()> {
                 share_factor,
                 admin_token,
             )?;
+        }
+
+        Commands::PoolMine {
+            pool,
+            address,
+            threads,
+        } => {
+            quantacore::pool::run_pool_miner(&pool, &address, threads)?;
         }
     }
 

@@ -756,6 +756,11 @@ fn render_pool_html() -> String {
   input { width: 100%; box-sizing: border-box; background: #0e1420; border: 1px solid #2a3954; color: #e6edf3; border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, monospace; font-size: 13px; }
   button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; }
   button.stop { background: #9e2a2b; }
+  button.sec { background: #212b3d; border: 1px solid #303d55; color: #e6edf3; }
+  button.sec:hover { border-color: #5ad2ff; }
+  button.mini { padding: 4px 8px; font-size: 11px; border-radius: 6px; font-weight: 600; }
+  a.txlink { color: #5ad2ff; text-decoration: none; }
+  a.txlink:hover { text-decoration: underline; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; min-width: 420px; }
   th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid #1e2738; white-space: nowrap; }
   th { color: #8b949e; font-family: system-ui, sans-serif; }
@@ -787,8 +792,10 @@ fn render_pool_html() -> String {
       Tip for phones: keep screen ON while charging to avoid battery drain or overheating.
     </p>
     <input id="minerAddr" placeholder="Enter your qcr1... wallet address" />
-    <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
       <button id="mineBtn" onclick="toggleMine()">&#9654; Start Pool Mining</button>
+      <button class="sec" onclick="shareMinerOnX()">&#120143; Share on X</button>
+      <button class="sec" onclick="copyShareLink(this)">Copy Share Link</button>
       <span class="mono" id="mineStats">IDLE | 0.0 H/s | Accepted: 0 | Owed: 0.00000000 QCR</span>
     </div>
     <div id="mineLog" class="mono" style="margin-top:8px;color:#8b949e;">Ready.</div>
@@ -798,8 +805,8 @@ fn render_pool_html() -> String {
     <div class="k">Pool Miners Leaderboard</div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Owed (QCR)</th><th>Paid (QCR)</th></tr></thead>
-        <tbody id="minerRows"><tr><td colspan="5">No shares submitted yet.</td></tr></tbody>
+        <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Owed (QCR)</th><th>Paid (QCR)</th><th>Share</th></tr></thead>
+        <tbody id="minerRows"><tr><td colspan="6">No shares submitted yet.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -808,8 +815,8 @@ fn render_pool_html() -> String {
     <div class="k">Recent Payouts (Verified Proof)</div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Address</th><th>Paid (QCR)</th><th>TxID</th></tr></thead>
-        <tbody id="payoutRows"><tr><td colspan="3">No payouts recorded yet.</td></tr></tbody>
+        <thead><tr><th>Address</th><th>Paid (QCR)</th><th>TxID (Verify)</th><th>Share</th></tr></thead>
+        <tbody id="payoutRows"><tr><td colspan="4">No payouts recorded yet.</td></tr></tbody>
       </table>
     </div>
     <div class="pager">
@@ -849,13 +856,51 @@ let payOffset = 0;
 let blkOffset = 0;
 let allPayouts = [];
 let allBlocks = [];
+let allMiners = [];
+
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function copyText(text, btn) {
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(text).then(() => {
+      if (btn) { const old = btn.textContent; btn.textContent = 'Copied!'; setTimeout(() => btn.textContent = old, 1200); }
+    });
+  }
+}
+function openXShare(text, url) {
+  window.open('https://twitter.com/intent/tweet?text=' + encodeURIComponent(text) + '&url=' + encodeURIComponent(url), '_blank', 'noopener');
+}
+window.shareMinerIdx = function(i) {
+  const m = allMiners[i]; if (!m) return;
+  const paid = Number(m.paid_qcr || 0);
+  const text = paid > 0
+    ? `I'm mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nPaid so far: ${paid.toLocaleString()} QCR (${m.total_shares} shares)\nZero premine • Fair CPU/mobile mining`
+    : `I'm mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nTotal shares: ${m.total_shares} • Owed: ${m.owed_qcr} QCR\nZero premine • Fair CPU/mobile mining`;
+  openXShare(text, `https://pool.quantacore.live/?addr=${encodeURIComponent(m.address)}`);
+};
+window.sharePayoutIdx = function(i, btn) {
+  const p = allPayouts[payOffset + i]; if (!p) return;
+  const url = `https://quantacore.live/?tx=${encodeURIComponent(p.txid)}`;
+  copyText(url, btn);
+};
+window.shareMinerOnX = function() {
+  const addr = document.getElementById('minerAddr').value.trim();
+  const idx = allMiners.findIndex(m => m.address === addr);
+  if (idx >= 0) { window.shareMinerIdx(idx); return; }
+  const url = addr.startsWith('qcr1') ? `https://pool.quantacore.live/?addr=${encodeURIComponent(addr)}` : 'https://pool.quantacore.live';
+  openXShare(`Mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nZero premine • Fair CPU & mobile Argon2id mining`, url);
+};
+window.copyShareLink = function(btn) {
+  const addr = document.getElementById('minerAddr').value.trim();
+  const url = addr.startsWith('qcr1') ? `https://pool.quantacore.live/?addr=${encodeURIComponent(addr)}` : 'https://pool.quantacore.live';
+  copyText(url, btn);
+};
 
 function renderPayouts() {
   const total = allPayouts.length;
   const slice = allPayouts.slice(payOffset, payOffset + PAGE_SIZE);
   document.getElementById('payoutRows').innerHTML = slice.length
-    ? slice.map(p => `<tr><td>${p.address}</td><td class="ok">${p.amount_qcr}</td><td>${p.txid}</td></tr>`).join('')
-    : '<tr><td colspan="3">No payouts recorded yet.</td></tr>';
+    ? slice.map((p, i) => `<tr><td><a class="txlink" href="https://quantacore.live/?addr=${encodeURIComponent(p.address)}" target="_blank" rel="noopener">${esc(p.address)}</a></td><td class="ok">${esc(p.amount_qcr)}</td><td><a class="txlink" href="https://quantacore.live/?tx=${encodeURIComponent(p.txid)}" target="_blank" rel="noopener">${esc(p.txid)}</a></td><td><button class="sec mini" onclick="sharePayoutIdx(${i}, this)">Copy Proof</button></td></tr>`).join('')
+    : '<tr><td colspan="4">No payouts recorded yet.</td></tr>';
   document.getElementById('payInfo').textContent = total ? `Showing ${payOffset+1}-${Math.min(payOffset+PAGE_SIZE, total)} of ${total}` : '0 payouts';
   document.getElementById('payPrev').disabled = payOffset <= 0;
   document.getElementById('payNext').disabled = payOffset + PAGE_SIZE >= total;
@@ -902,9 +947,10 @@ async function refreshPool() {
     document.getElementById('pBlocks').textContent = d.blocks_found_count;
     document.getElementById('pFee').textContent = d.fee_pct.toFixed(1) + '%';
     document.getElementById('pFactor').textContent = d.share_factor + 'x easy';
-    document.getElementById('minerRows').innerHTML = (d.miners || []).length
-      ? d.miners.map(m => `<tr><td>${m.address}</td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${m.owed_qcr}</td><td class="ok">${m.paid_qcr || '0.00000000'}</td></tr>`).join('')
-      : '<tr><td colspan="5">No shares submitted yet.</td></tr>';
+    allMiners = d.miners || [];
+    document.getElementById('minerRows').innerHTML = allMiners.length
+      ? allMiners.map((m, i) => `<tr><td><a class="txlink" href="https://quantacore.live/?addr=${encodeURIComponent(m.address)}" target="_blank" rel="noopener">${esc(m.address)}</a></td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${esc(m.owed_qcr)}</td><td class="ok">${esc(m.paid_qcr || '0.00000000')}</td><td><button class="sec mini" onclick="shareMinerIdx(${i})">&#120143; Share</button></td></tr>`).join('')
+      : '<tr><td colspan="6">No shares submitted yet.</td></tr>';
     allPayouts = d.recent_payouts || [];
     allBlocks = d.recent_blocks || [];
     renderPayouts();
@@ -982,8 +1028,12 @@ async function mineLoop(addr) {
   }
 }
 
-const savedAddr = localStorage.getItem('qcr_pool_addr');
-if (savedAddr) document.getElementById('minerAddr').value = savedAddr;
+const urlAddr = new URLSearchParams(window.location.search).get('addr');
+const savedAddr = (urlAddr && urlAddr.startsWith('qcr1')) ? urlAddr.trim() : localStorage.getItem('qcr_pool_addr');
+if (savedAddr) {
+  document.getElementById('minerAddr').value = savedAddr;
+  if (urlAddr && urlAddr.startsWith('qcr1')) localStorage.setItem('qcr_pool_addr', savedAddr);
+}
 refreshPool();
 setInterval(refreshPool, 5000);
 </script>

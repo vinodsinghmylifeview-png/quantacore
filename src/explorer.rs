@@ -1258,6 +1258,21 @@ function copyVal(text, btn) {
   }
 }
 
+function setQueryParam(param, value) {
+  const next = value ? `/?${param}=${encodeURIComponent(value)}` : '/';
+  if (window.location.pathname + window.location.search !== next) {
+    history.replaceState(null, '', next);
+  }
+}
+
+function shareUrl(param, value) {
+  return `${window.location.origin}/?${param}=${encodeURIComponent(value)}`;
+}
+
+function shareOnX(text, url) {
+  window.open('https://twitter.com/intent/tweet?text=' + encodeURIComponent(text) + '&url=' + encodeURIComponent(url), '_blank', 'noopener');
+}
+
 function renderSvgLine(points, key, color, refLine) {
   if (!points || points.length < 2) return '<span class="mono" style="color:#8b949e;">Not enough blocks</span>';
   const W = 500, H = 110, pad = 6;
@@ -1328,6 +1343,7 @@ function page(dir) {
 function clearSearch() {
   document.getElementById('qInput').value = '';
   document.getElementById('searchResult').style.display = 'none';
+  setQueryParam(null, '');
 }
 
 function fmtTime(ts) {
@@ -1337,13 +1353,19 @@ function fmtTime(ts) {
 }
 
 function renderBlockBox(b) {
+  const blkUrl = shareUrl('block', b.height);
+  const blkText = `QuantaCore (QCR) Block #${b.height} confirmed (${b.confirmations} conf) • Post-Quantum ML-DSA-65 ledger`;
   const txHtml = b.transactions.map(t => {
-    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address} <button class="copy-btn" onclick="copyVal('${o.address}', this)">Copy</button>`).join('<br/>');
+    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; <a href="/?addr=${encodeURIComponent(o.address)}" style="color:#5ad2ff;text-decoration:none;" onclick="event.preventDefault();document.getElementById('qInput').value='${o.address}';doSearch()">${o.address}</a> <button class="copy-btn" onclick="copyVal('${o.address}', this)">Copy</button>`).join('<br/>');
     return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid #243047;" class="mono">
       <b>${t.is_coinbase ? 'Coinbase Reward' : 'Transfer (' + t.algo + ')'}</b><br/>
-      TxID: ${t.txid} <button class="copy-btn" onclick="copyVal('${t.txid}', this)">Copy</button><br/>${outs}</div>`;
+      TxID: ${t.txid} <button class="copy-btn" onclick="copyVal('${t.txid}', this)">Copy</button> <button class="copy-btn" onclick="copyVal(shareUrl('tx','${t.txid}'), this)">Copy Link</button><br/>${outs}</div>`;
   }).join('');
-  return `<b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span><br/>
+  return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+      <b>Block #${b.height}</b> &mdash; <span class="ok">${b.confirmations} confirmation(s)</span>
+      <button class="copy-btn" onclick="copyVal('${blkUrl}', this)">Copy Block Link</button>
+      <button class="copy-btn" onclick="shareOnX('${blkText}', '${blkUrl}')">&#120143; Share</button>
+    </div>
     <span class="mono" style="color:#8b949e;word-break:break-all;">Mined: ${fmtTime(b.timestamp)}<br/>Hash: ${b.hash} <button class="copy-btn" onclick="copyVal('${b.hash}', this)">Copy</button><br/>Bits: ${b.bits} | Nonce: ${b.nonce}</span>${txHtml}`;
 }
 
@@ -1365,7 +1387,12 @@ async function showBlock(h) {
   const r = await fetch('/api/block/' + h);
   const b = await r.json();
   box.style.display = 'block';
-  box.innerHTML = r.ok ? renderBlockBox(b) : `<span class="err">${b.error}</span>`;
+  if (r.ok) {
+    setQueryParam('block', h);
+    box.innerHTML = renderBlockBox(b);
+  } else {
+    box.innerHTML = `<span class="err">${b.error}</span>`;
+  }
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -1377,19 +1404,55 @@ async function doSearch() {
   const res = await r.json();
   box.style.display = 'block';
   if (!r.ok) { box.innerHTML = `<span class="err">${res.error}</span>`; return; }
-  if (res.type === 'block') { box.innerHTML = renderBlockBox(res.data); return; }
+  if (res.type === 'block') {
+    setQueryParam('block', res.data.height);
+    box.innerHTML = renderBlockBox(res.data);
+    return;
+  }
   if (res.type === 'tx') {
     const t = res.data;
-    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; ${o.address}`).join('<br/>');
-    box.innerHTML = `<b>${t.is_coinbase ? 'Coinbase Tx' : 'Transfer Tx'}</b> in Block #${t.height} &mdash; <span class="ok">${t.confirmations} confirmation(s)</span><div class="mono" style="margin-top:6px;">TxID: ${t.txid}<br/>${outs}</div>`;
+    const txUrl = shareUrl('tx', t.txid);
+    const txText = `Verified QuantaCore (QCR) ML-DSA-65 tx in Block #${t.height} (${t.confirmations} conf)`;
+    setQueryParam('tx', t.txid);
+    const outs = t.outputs.map(o => `${o.amount_qcr} QCR &rarr; <a href="/?addr=${encodeURIComponent(o.address)}" style="color:#5ad2ff;text-decoration:none;" onclick="event.preventDefault();document.getElementById('qInput').value='${o.address}';doSearch()">${o.address}</a>`).join('<br/>');
+    box.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <b>${t.is_coinbase ? 'Coinbase Tx' : 'Transfer Tx'}</b> in <a href="/?block=${t.height}" style="color:#5ad2ff;" onclick="event.preventDefault();showBlock(${t.height})">Block #${t.height}</a> &mdash; <span class="ok">${t.confirmations} confirmation(s)</span>
+        <button class="copy-btn" onclick="copyVal('${txUrl}', this)">Copy Tx Link</button>
+        <button class="copy-btn" onclick="shareOnX('${txText}', '${txUrl}')">&#120143; Share</button>
+      </div>
+      <div class="mono" style="margin-top:6px;word-break:break-all;">TxID: ${t.txid} <button class="copy-btn" onclick="copyVal('${t.txid}', this)">Copy</button><br/>${outs}</div>`;
     return;
   }
   const a = res.data;
+  const addrUrl = shareUrl('addr', a.address);
+  const addrText = `Check my quantum-safe QuantaCore (QCR) wallet balance & history (${a.spendable_qcr} QCR spendable)`;
+  setQueryParam('addr', a.address);
   const hist = (a.history || []).slice(0, 12).map(h =>
-    `<div style="margin-top:4px;" class="mono">#${h.height} (${h.confirmations} conf) &bull; ${h.is_coinbase ? 'Mined' : 'Received'} <b>+${h.received_qcr} QCR</b> &bull; ${short(h.txid, 18)}</div>`
+    `<div style="margin-top:4px;word-break:break-all;" class="mono"><a href="/?block=${h.height}" style="color:#5ad2ff;" onclick="event.preventDefault();showBlock(${h.height})">#${h.height}</a> (${h.confirmations} conf) &bull; ${h.is_coinbase ? 'Mined' : 'Received'} <b>+${h.received_qcr} QCR</b> &bull; <a href="/?tx=${encodeURIComponent(h.txid)}" style="color:#8b949e;" onclick="event.preventDefault();document.getElementById('qInput').value='${h.txid}';doSearch()">${short(h.txid, 18)}</a></div>`
   ).join('');
-  box.innerHTML = `<b class="ok">${a.address}</b><br/><span class="mono">Spendable: <b>${a.spendable_qcr} QCR</b> | Immature: ${a.immature_qcr} QCR | UTXOs: ${a.utxo_count}</span><div style="margin-top:8px;border-top:1px solid #243047;padding-top:6px;"><b>Recent Incoming Activity:</b>${hist || '<div class="mono">No history</div>'}</div>`;
+  box.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <b class="ok" style="word-break:break-all;">${a.address}</b>
+      <button class="copy-btn" onclick="copyVal('${a.address}', this)">Copy</button>
+      <button class="copy-btn" onclick="copyVal('${addrUrl}', this)">Copy Link</button>
+      <button class="copy-btn" onclick="shareOnX('${addrText}', '${addrUrl}')">&#120143; Share</button>
+    </div>
+    <span class="mono">Spendable: <b>${a.spendable_qcr} QCR</b> | Immature: ${a.immature_qcr} QCR | UTXOs: ${a.utxo_count}</span>
+    <div style="margin-top:8px;border-top:1px solid #243047;padding-top:6px;"><b>Recent Incoming Activity:</b>${hist || '<div class="mono">No history</div>'}</div>`;
 }
+
+(function initFromQuery() {
+  const sp = new URLSearchParams(window.location.search);
+  const blk = sp.get('block');
+  const addr = sp.get('addr');
+  const tx = sp.get('tx');
+  const q = sp.get('q');
+  if (blk) {
+    showBlock(blk);
+  } else if (addr || tx || q) {
+    document.getElementById('qInput').value = (addr || tx || q).trim();
+    doSearch();
+  }
+})();
 
 refresh();
 setInterval(refresh, 3000);

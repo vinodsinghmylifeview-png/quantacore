@@ -140,14 +140,14 @@ struct FaucetRuntime {
 }
 
 impl FaucetRuntime {
-    fn save_state(&self) {
+    fn save_state(&self) -> std::io::Result<()> {
         let path = self.data_dir.join(FAUCET_STATE_FILE);
-        if let Ok(json) = serde_json::to_string_pretty(&self.state) {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
+        let json = serde_json::to_string_pretty(&self.state)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     fn sync_chain(&mut self) {
@@ -191,6 +191,23 @@ impl FaucetRuntime {
             );
         }
 
+        // Reserve & persist claim BEFORE creating/broadcasting the tx so a restart or
+        // disk-full condition can never cause double-dispensing.
+        let prev_state = self.state.clone();
+        self.state
+            .record_claim(&to_str, client_ip, self.claim_quanta, "pending", now);
+        if let Err(e) = self.save_state() {
+            self.state = prev_state;
+            return (
+                500,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("Faucet state save failed — no coins sent ({e})")
+                })
+                .to_string(),
+            );
+        }
+
         let _ = self.chain.refresh_mempool();
         let txid = match self.chain.create_and_submit_tx(
             &self.wallet,
@@ -200,6 +217,8 @@ impl FaucetRuntime {
         ) {
             Ok(id) => id,
             Err(e) => {
+                self.state = prev_state;
+                let _ = self.save_state();
                 return (
                     503,
                     serde_json::json!({
@@ -226,9 +245,11 @@ impl FaucetRuntime {
         };
 
         if !broadcast_ok {
-            // Roll back local mempool entry on disk & memory so the user can retry cleanly.
+            // Roll back local mempool entry on disk & memory AND revert reserved claim.
             self.chain.mempool.retain(|t| t.txid() != txid);
             let _ = storage::remove_mempool_tx(&self.chain.data_dir, &txid);
+            self.state = prev_state;
+            let _ = self.save_state();
             return (
                 502,
                 serde_json::json!({
@@ -240,9 +261,12 @@ impl FaucetRuntime {
         }
 
         let txid_hex = hex::encode(txid);
-        self.state
-            .record_claim(&to_str, client_ip, self.claim_quanta, &txid_hex, now);
-        self.save_state();
+        if let Some(rec) = self.state.recent_claims.first_mut() {
+            if rec.address == to_str && rec.txid == "pending" {
+                rec.txid = txid_hex.clone();
+            }
+        }
+        let _ = self.save_state();
 
         let remaining = self.state.remaining_today(self.daily_cap_quanta, now);
         (
@@ -306,10 +330,22 @@ pub fn run_faucet(
     let _ = sync_from_peer(&mut chain, peer_addr);
 
     let state_path = data_dir.join(FAUCET_STATE_FILE);
-    let state: FaucetState = std::fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let state: FaucetState = if !state_path.exists() {
+        FaucetState::default()
+    } else {
+        let raw = std::fs::read_to_string(&state_path).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("failed to read {FAUCET_STATE_FILE}: {e}"),
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt {FAUCET_STATE_FILE} (refusing to reset claim history): {e}"),
+            )
+        })?
+    };
 
     let faucet_addr = wallet.address().encode();
     let rt = Arc::new(Mutex::new(FaucetRuntime {

@@ -114,6 +114,7 @@ struct QuantaCoreApp {
     spendable: u64,
     immature: u64,
     utxo_count: usize,
+    utxo_summary: quantacore::chain::UtxoSummary,
 
     // Explorer snapshot
     recent_blocks: Vec<BlockRow>,
@@ -182,6 +183,7 @@ impl Default for QuantaCoreApp {
             spendable: 0,
             immature: 0,
             utxo_count: 0,
+            utxo_summary: quantacore::chain::UtxoSummary::default(),
             recent_blocks: Vec::new(),
             selected_block_height: None,
             selected_block_timestamp: 0,
@@ -274,6 +276,7 @@ impl QuantaCoreApp {
                 self.spendable = bal.spendable;
                 self.immature = bal.immature;
                 self.utxo_count = bal.utxo_count;
+                self.utxo_summary = chain.utxo_summary_of(&addr);
             }
 
             self.recent_blocks = chain
@@ -1204,6 +1207,60 @@ impl eframe::App for QuantaCoreApp {
                             format_qcr(self.immature),
                             self.utxo_count
                         ));
+                        let s = self.utxo_summary;
+                        ui.small(format!(
+                            "Notes:  ≤100: {}  |  100–2.5k: {}  |  2.5k–50k: {}  |  >50k: {}",
+                            s.le_100_count, s.le_2500_count, s.le_50k_count, s.gt_50k_count
+                        ));
+                        if s.spendable_count >= 2 {
+                            ui.horizontal(|ui| {
+                                let lbl = format!(
+                                    "Consolidate UTXOs (merge up to 200 small → 1, fee 0.01 QCR)"
+                                );
+                                if ui.button(lbl).clicked() {
+                                    if self.mining {
+                                        self.log("Stop mining first before consolidating UTXOs.");
+                                    } else if self.password.is_empty() {
+                                        self.log("Enter your wallet Password above first to consolidate UTXOs.");
+                                    } else {
+                                        let w_path = PathBuf::from(self.wallet_path.trim());
+                                        let d_path = PathBuf::from(self.data_dir.trim());
+                                        let peer_list: Vec<String> = self
+                                            .peer_addr
+                                            .split(',')
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        let res = (|| -> Result<String, String> {
+                                            let w = Wallet::load_encrypted(&w_path, &self.password)
+                                                .map_err(|e| e.to_string())?;
+                                            let mut c = Blockchain::load(&d_path, None)
+                                                .map_err(|e| e.to_string())?;
+                                            let (txid, merged, out_q) = c
+                                                .consolidate_utxos(&w, 200, 1_000_000)
+                                                .map_err(|e| e.to_string())?;
+                                            let txid_hex = hex::encode(txid);
+                                            if !peer_list.is_empty() {
+                                                if let Some(tx) = c.mempool.iter().find(|t| t.txid() == txid).cloned() {
+                                                    let _ = broadcast_tx(&peer_list, c.network, &tx);
+                                                }
+                                            }
+                                            Ok(format!(
+                                                "Consolidated {merged} UTXO(s) → {} QCR! TxID: {txid_hex}",
+                                                format_qcr(out_q)
+                                            ))
+                                        })();
+                                        match res {
+                                            Ok(msg) => {
+                                                self.log(msg);
+                                                self.refresh_status();
+                                            }
+                                            Err(e) => self.log(format!("Consolidate failed: {e}")),
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     }
                 });
 

@@ -66,6 +66,10 @@ pub enum ChainError {
     InvalidCoinbaseHeight { expected: u64, got: u64 },
     #[error("coinbase output ({got}) exceeds allowed reward + fees ({max})")]
     ExcessiveCoinbase { got: u64, max: u64 },
+    #[error("transaction too large ({got} bytes > max 2 MiB) — too many small UTXOs! Run 'Consolidate UTXOs' (or `quantacore wallet consolidate`) first to merge up to 200 small UTXOs into 1 (0.01 QCR fee).")]
+    TooManySmallUtxos { got: usize },
+    #[error("nothing to consolidate: need at least 2 spendable UTXOs (have {have})")]
+    NothingToConsolidate { have: usize },
     #[error("supply cap exceeded (max {MAX_SUPPLY} quanta)")]
     SupplyCapExceeded,
     #[error("double spend within block")]
@@ -96,6 +100,21 @@ pub struct UtxoEntry {
     pub output: TxOutput,
     pub height: u64,
     pub is_coinbase: bool,
+}
+
+/// Note-size breakdown of an address's UTXOs (similar to cash denominations).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UtxoSummary {
+    pub spendable_count: usize,
+    pub immature_count: usize,
+    pub le_100_count: usize,
+    pub le_2500_count: usize,
+    pub le_50k_count: usize,
+    pub gt_50k_count: usize,
+    pub le_100_quanta: u64,
+    pub le_2500_quanta: u64,
+    pub le_50k_quanta: u64,
+    pub gt_50k_quanta: u64,
 }
 
 /// Balance breakdown for an address.
@@ -467,6 +486,117 @@ impl Blockchain {
         bal
     }
 
+    /// Returns a note-size breakdown of all UTXOs owned by `addr`.
+    pub fn utxo_summary_of(&self, addr: &Address) -> UtxoSummary {
+        let height = self.height();
+        let maturity = self.network.coinbase_maturity();
+        let q = crate::params::QUANTA_PER_QCR;
+        let mut s = UtxoSummary::default();
+
+        for entry in self.utxos.values() {
+            if entry.output.algo_id == addr.algo_id
+                && entry.output.recipient_hash == addr.pubkey_hash
+            {
+                let confs = height.saturating_sub(entry.height);
+                if entry.is_coinbase && confs < maturity {
+                    s.immature_count += 1;
+                    continue;
+                }
+                s.spendable_count += 1;
+                let amt = entry.output.amount;
+                if amt <= 100 * q {
+                    s.le_100_count += 1;
+                    s.le_100_quanta = s.le_100_quanta.saturating_add(amt);
+                } else if amt <= 2_500 * q {
+                    s.le_2500_count += 1;
+                    s.le_2500_quanta = s.le_2500_quanta.saturating_add(amt);
+                } else if amt <= 50_000 * q {
+                    s.le_50k_count += 1;
+                    s.le_50k_quanta = s.le_50k_quanta.saturating_add(amt);
+                } else {
+                    s.gt_50k_count += 1;
+                    s.gt_50k_quanta = s.gt_50k_quanta.saturating_add(amt);
+                }
+            }
+        }
+        s
+    }
+
+    /// Consolidates up to `max_inputs` (smallest-first) spendable UTXOs owned by `wallet`
+    /// into **1 single output** back to the wallet's own address.
+    /// Returns `(txid, inputs_merged, consolidated_output_quanta)`.
+    pub fn consolidate_utxos(
+        &mut self,
+        wallet: &Wallet,
+        max_inputs: usize,
+        fee: u64,
+    ) -> Result<(Hash32, usize, u64), ChainError> {
+        let sender = wallet.address();
+        let next_height = self.height() + 1;
+        let maturity = self.network.coinbase_maturity();
+        let cap = max_inputs.clamp(2, 300);
+
+        let mut reserved: HashSet<OutPoint> = HashSet::new();
+        for tx in &self.mempool {
+            for inp in &tx.inputs {
+                reserved.insert(inp.prevout);
+            }
+        }
+
+        let mut candidates: Vec<(OutPoint, u64)> = self
+            .utxos
+            .iter()
+            .filter(|(op, entry)| {
+                !reserved.contains(op)
+                    && entry.output.algo_id == sender.algo_id
+                    && entry.output.recipient_hash == sender.pubkey_hash
+                    && (!entry.is_coinbase || next_height.saturating_sub(entry.height) >= maturity)
+            })
+            .map(|(op, e)| (*op, e.output.amount))
+            .collect();
+
+        if candidates.len() < 2 {
+            return Err(ChainError::NothingToConsolidate {
+                have: candidates.len(),
+            });
+        }
+
+        // Smallest-first merges tiny notes together most efficiently!
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.txid.cmp(&b.0.txid)));
+        candidates.truncate(cap);
+
+        let inputs_count = candidates.len();
+        let mut gathered = 0u64;
+        let mut inputs = Vec::with_capacity(inputs_count);
+        for (prevout, amt) in candidates {
+            gathered = gathered.saturating_add(amt);
+            inputs.push(TxInput {
+                prevout,
+                algo_id: wallet.keypair.algo_id,
+                public_key: Vec::new(),
+                signature: Vec::new(),
+            });
+        }
+        if gathered <= fee {
+            return Err(ChainError::InsufficientBalance {
+                need: fee.saturating_add(1),
+                have: gathered,
+            });
+        }
+        let out_amount = gathered - fee;
+        let mut tx = Transaction {
+            version: TX_VERSION,
+            inputs,
+            outputs: vec![TxOutput::to_address(out_amount, sender)],
+            lock_time: self.height(),
+        };
+        tx.sign_all(&wallet.keypair)?;
+        let txid = tx.txid();
+        self.add_to_mempool(tx.clone())?;
+        storage::put_mempool_tx(&self.data_dir, &tx)?;
+        Ok((txid, inputs_count, out_amount))
+    }
+
     /// Creates, signs (ML-DSA-65 / SLH-DSA), validates, and adds a single-recipient transfer.
     pub fn create_and_submit_tx(
         &mut self,
@@ -572,7 +702,14 @@ impl Blockchain {
         };
         tx.sign_all(&wallet.keypair)?;
         let txid = tx.txid();
-        self.add_to_mempool(tx.clone())?;
+        if let Err(e) = self.add_to_mempool(tx.clone()) {
+            return match e {
+                ChainError::Tx(TxError::TooLarge(got)) => {
+                    Err(ChainError::TooManySmallUtxos { got })
+                }
+                other => Err(other),
+            };
+        }
         storage::put_mempool_tx(&self.data_dir, &tx)?;
         Ok(txid)
     }

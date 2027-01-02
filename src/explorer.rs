@@ -425,7 +425,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
-        "version": "0.15.3",
+        "version": "0.16.0",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),
@@ -1352,16 +1352,16 @@ fn render_index_html() -> String {
       <h3 class="section-title">Top Miners Leaderboard</h3>
       <div class="table-wrap side-scroll">
         <table>
-          <thead><tr><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
-          <tbody id="miners"><tr><td colspan="3">Loading...</td></tr></tbody>
+          <thead><tr><th>#</th><th>Miner</th><th>Blocks</th><th>Share</th></tr></thead>
+          <tbody id="miners"><tr><td colspan="4">Loading...</td></tr></tbody>
         </table>
       </div>
 
       <h3 class="section-title" style="margin-top:16px;">Rich List (Top Holders)</h3>
       <div class="table-wrap side-scroll">
         <table>
-          <thead><tr><th>Address</th><th>Balance (QCR)</th><th>Share</th></tr></thead>
-          <tbody id="richlist"><tr><td colspan="3">Loading...</td></tr></tbody>
+          <thead><tr><th>#</th><th>Address</th><th>Balance (QCR)</th><th>Share</th></tr></thead>
+          <tbody id="richlist"><tr><td colspan="4">Loading...</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -1462,13 +1462,13 @@ async function refresh() {
     document.getElementById('prevBtn').disabled = offset <= 0;
     document.getElementById('nextBtn').disabled = offset + limit >= totalBlocks;
 
-    document.getElementById('miners').innerHTML = mns.length ? mns.map(m =>
-      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${m.address}';doSearch()"><td style="word-break:break-all;">${m.address}</td><td>${m.blocks}</td><td>${m.share_pct}%</td></tr>`
-    ).join('') : '<tr><td colspan="3">No mined blocks yet</td></tr>';
+    document.getElementById('miners').innerHTML = mns.length ? mns.map((m, i) =>
+      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${m.address}';doSearch()"><td>${i+1}</td><td style="word-break:break-all;">${m.address}</td><td>${m.blocks}</td><td>${m.share_pct}%</td></tr>`
+    ).join('') : '<tr><td colspan="4">No mined blocks yet</td></tr>';
 
-    document.getElementById('richlist').innerHTML = rl.length ? rl.map(h =>
-      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${h.address}';doSearch()"><td style="word-break:break-all;">${h.address}</td><td>${h.balance_qcr.split('.')[0]}</td><td>${h.share_pct}%</td></tr>`
-    ).join('') : '<tr><td colspan="3">No holders yet</td></tr>';
+    document.getElementById('richlist').innerHTML = rl.length ? rl.map((h, i) =>
+      `<tr style="cursor:pointer" onclick="document.getElementById('qInput').value='${h.address}';doSearch()"><td>${i+1}</td><td style="word-break:break-all;">${h.address}</td><td>${h.balance_qcr.split('.')[0]}</td><td>${h.share_pct}%</td></tr>`
+    ).join('') : '<tr><td colspan="4">No holders yet</td></tr>';
   } catch (e) { console.error(e); }
 }
 

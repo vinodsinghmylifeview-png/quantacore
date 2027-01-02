@@ -265,6 +265,24 @@ enum WalletAction {
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
     },
+    /// Consolidate up to `--max-inputs` small spendable UTXOs into **1** single UTXO back to yourself.
+    Consolidate {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Max number of smallest spendable UTXOs to merge in one tx (2..=300, default 200).
+        #[arg(long, default_value_t = 200)]
+        max_inputs: usize,
+        /// Network fee (QCR).
+        #[arg(long, default_value = "0.01")]
+        fee: String,
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional peer node address(es) to broadcast the consolidation tx to.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -456,12 +474,47 @@ fn main() -> Result<()> {
                 let addr = Wallet::read_address_only(&wallet)?;
                 let chain = Blockchain::load(&data_dir, None)?;
                 let bal = chain.balance_of(&addr);
+                let s = chain.utxo_summary_of(&addr);
                 println!("Address   : {addr}");
                 println!("Network   : {}", chain.network);
                 println!("Height    : {}", chain.height());
                 println!("Spendable : {} {COIN_TICKER}", format_qcr(bal.spendable));
                 println!("Immature  : {} {COIN_TICKER}", format_qcr(bal.immature));
-                println!("UTXOs     : {}", bal.utxo_count);
+                println!("UTXOs     : {} (spendable: {}, immature: {})", bal.utxo_count, s.spendable_count, s.immature_count);
+                println!("Notes Breakdown:");
+                println!("  <= 100 QCR       : {:>4} note(s) | {} {COIN_TICKER}", s.le_100_count, format_qcr(s.le_100_quanta));
+                println!("  100 - 2,500 QCR  : {:>4} note(s) | {} {COIN_TICKER}", s.le_2500_count, format_qcr(s.le_2500_quanta));
+                println!("  2,500 - 50k QCR  : {:>4} note(s) | {} {COIN_TICKER}", s.le_50k_count, format_qcr(s.le_50k_quanta));
+                println!("  > 50k QCR        : {:>4} note(s) | {} {COIN_TICKER}", s.gt_50k_count, format_qcr(s.gt_50k_quanta));
+            }
+            WalletAction::Consolidate {
+                wallet,
+                data_dir,
+                max_inputs,
+                fee,
+                password,
+                peers,
+            } => {
+                let pw = match password {
+                    Some(p) => p,
+                    None => rpassword::prompt_password("Wallet password: ")?,
+                };
+                let fee_q = parse_qcr(&fee).map_err(|e| anyhow::anyhow!(e))?;
+                let w = Wallet::load_encrypted(&wallet, &pw)?;
+                let mut chain = Blockchain::load(&data_dir, None)?;
+                let (txid, merged, out_q) = chain.consolidate_utxos(&w, max_inputs, fee_q)?;
+                println!("Consolidated {merged} small UTXO(s) -> 1 UTXO of {} {COIN_TICKER} (fee: {} {COIN_TICKER})", format_qcr(out_q), format_qcr(fee_q));
+                println!("TxID : {}", hex::encode(txid));
+                if !peers.is_empty() {
+                    if let Some(tx) = chain.mempool.iter().find(|t| t.txid() == txid).cloned() {
+                        for (p, outcome) in broadcast_tx(&peers, chain.network, &tx) {
+                            match outcome {
+                                Ok(()) => println!("Broadcast to {p}: ACCEPTED"),
+                                Err(e) => eprintln!("Broadcast to {p}: FAILED ({e})"),
+                            }
+                        }
+                    }
+                }
             }
         },
 

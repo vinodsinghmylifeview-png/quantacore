@@ -151,6 +151,13 @@
       </div>
 
       <div class="card">
+        <div class="k">Notes (UTXO Breakdown)</div>
+        <div id="utxoSummary" class="mono" style="font-size:12px;color:#8b949e;">Loading UTXO breakdown...</div>
+        <button id="consolidateBtn" class="sec hidden" onclick="doConsolidate()" style="margin-top:10px;">Consolidate Small UTXOs (0.01 QCR fee)</button>
+        <div id="consolidateMsg" class="msg hidden"></div>
+      </div>
+
+      <div class="card">
         <div class="k">Recent Activity</div>
         <div id="histList" style="font-size:12px;color:#8b949e;">No activity yet.</div>
       </div>
@@ -478,6 +485,7 @@ window.refreshBalance = async function() {
       document.getElementById('balImm').textContent = u.immature_qcr;
       document.getElementById('chainH').textContent = u.height;
       document.getElementById('netBadge').textContent = u.network || 'mainnet';
+      renderUtxoSummary(cachedUtxos);
     }
     if (addrResp.ok) {
       const a = await addrResp.json();
@@ -488,6 +496,62 @@ window.refreshBalance = async function() {
     }
   } catch (e) {
     console.error(e);
+  }
+};
+
+function renderUtxoSummary(utxos) {
+  const el = document.getElementById('utxoSummary');
+  const btn = document.getElementById('consolidateBtn');
+  if (!el || !btn) return;
+  const spendable = (utxos || []).filter(u => u.spendable);
+  let c100 = 0, c2500 = 0, c50k = 0, cGt = 0;
+  for (const u of spendable) {
+    const q = Number(u.amount_qcr || 0);
+    if (q <= 100) c100++;
+    else if (q <= 2500) c2500++;
+    else if (q <= 50000) c50k++;
+    else cGt++;
+  }
+  el.textContent = `Total spendable: ${spendable.length} note(s) • ≤100: ${c100} | 100–2.5k: ${c2500} | 2.5k–50k: ${c50k} | >50k: ${cGt}`;
+  btn.classList.toggle('hidden', spendable.length < 2);
+}
+
+window.doConsolidate = async function() {
+  if (!window.walletState) return;
+  const spendable = cachedUtxos
+    .filter(u => u.spendable)
+    .sort((a, b) => Number(a.amount) - Number(b.amount));
+  if (spendable.length < 2) { showMsg('consolidateMsg', 'Need at least 2 spendable UTXOs.', 'warn'); return; }
+  const batch = spendable.slice(0, 200);
+  const feeQuanta = 1000000n; // 0.01 QCR
+  const sumQuanta = batch.reduce((acc, u) => acc + BigInt(u.amount), 0n);
+  if (sumQuanta <= feeQuanta) { showMsg('consolidateMsg', 'Balance too low for consolidation fee.', 'err'); return; }
+  const outQcr = (Number(sumQuanta - feeQuanta) / 1e8).toFixed(8);
+  if (!confirm(`Merge ${batch.length} small UTXO(s) into 1 UTXO of ${outQcr} QCR? (Network fee: 0.01 QCR)`)) return;
+  const btn = document.getElementById('consolidateBtn');
+  btn.disabled = true;
+  try {
+    showMsg('consolidateMsg', `Signing consolidation of ${batch.length} UTXOs on device...`, 'warn');
+    const signed = JSON.parse(sign_transaction(
+      window.walletState.wallet_json,
+      JSON.stringify(batch),
+      window.walletState.address,
+      outQcr,
+      '0.01'
+    ));
+    const r = await fetch('/api/tx/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tx_hex: signed.tx_hex })
+    });
+    const out = await r.json();
+    if (!r.ok) throw new Error(out.error || 'Broadcast failed');
+    showMsg('consolidateMsg', `Consolidated ${batch.length} UTXO(s) → ${outQcr} QCR!\nTxID: ${out.txid}`, 'ok');
+    setTimeout(refreshBalance, 1500);
+  } catch (e) {
+    showMsg('consolidateMsg', 'Consolidate failed: ' + (e.message || String(e)), 'err');
+  } finally {
+    btn.disabled = false;
   }
 };
 

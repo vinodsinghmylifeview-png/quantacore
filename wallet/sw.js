@@ -1,4 +1,4 @@
-const CACHE = 'qcr-wallet-v4';
+const CACHE = 'qcr-wallet-v5';
 const ASSETS = [
   '/wallet/',
   '/wallet/index.html',

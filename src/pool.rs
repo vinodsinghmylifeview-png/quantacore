@@ -752,9 +752,9 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
                     .unwrap_or(0)
                     .cmp(&a["total_shares"].as_u64().unwrap_or(0))
             });
-            miners.truncate(25);
+            miners.truncate(200);
             let json = serde_json::json!({
-                "version": "0.15.3",
+                "version": "0.16.0",
                 "network": guard.network.name(),
                 "height": guard.chain.height(),
                 "pool_address": guard.pool_address.encode(),
@@ -1020,12 +1020,25 @@ fn render_pool_html() -> String {
   </div>
 
   <div class="card">
-    <div class="k">Pool Miners Leaderboard</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+      <div class="k" style="margin:0;">Pool Miners Leaderboard</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+        <button class="sec mini" id="fltAll" onclick="setMinerFilter('all')">All</button>
+        <button class="sec mini" id="fltPending" onclick="setMinerFilter('pending')">Pending (QCR)</button>
+        <button class="sec mini" id="fltOwed" onclick="setMinerFilter('owed')">Owed (QCR)</button>
+        <button class="sec mini" id="fltPaid" onclick="setMinerFilter('paid')">Paid (QCR)</button>
+      </div>
+    </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Pending (QCR)</th><th>Owed (QCR)</th><th>Paid (QCR)</th><th>Share</th></tr></thead>
-        <tbody id="minerRows"><tr><td colspan="7">No shares submitted yet.</td></tr></tbody>
+        <thead><tr><th>#</th><th>Address</th><th>Round</th><th>Total</th><th>Pending (QCR)</th><th>Owed (QCR)</th><th>Paid (QCR)</th><th>Share</th></tr></thead>
+        <tbody id="minerRows"><tr><td colspan="8">No shares submitted yet.</td></tr></tbody>
       </table>
+    </div>
+    <div class="pager">
+      <button id="minerPrev" onclick="minerPage(-1)">&larr; Back</button>
+      <span id="minerInfo">-</span>
+      <button id="minerNext" onclick="minerPage(1)">Next &rarr;</button>
     </div>
   </div>
 
@@ -1075,6 +1088,53 @@ let blkOffset = 0;
 let allPayouts = [];
 let allBlocks = [];
 let allMiners = [];
+let minerOffset = 0;
+let minerFilter = 'all';
+
+function getFilteredMiners() {
+  if (minerFilter === 'pending') {
+    return allMiners.filter(m => Number(m.pending_qcr || 0) > 0).sort((a, b) => Number(b.pending_qcr) - Number(a.pending_qcr));
+  }
+  if (minerFilter === 'owed') {
+    return allMiners.filter(m => Number(m.owed_qcr || 0) > 0).sort((a, b) => Number(b.owed_qcr) - Number(a.owed_qcr));
+  }
+  if (minerFilter === 'paid') {
+    return allMiners.filter(m => Number(m.paid_qcr || 0) > 0).sort((a, b) => Number(b.paid_qcr) - Number(a.paid_qcr));
+  }
+  return allMiners;
+}
+
+function renderMiners() {
+  for (const [id, key] of [['fltAll','all'],['fltPending','pending'],['fltOwed','owed'],['fltPaid','paid']]) {
+    const b = document.getElementById(id);
+    if (b) b.style.borderColor = (minerFilter === key) ? '#5ad2ff' : '#303d55';
+  }
+  const list = getFilteredMiners();
+  const total = list.length;
+  if (minerOffset >= total) minerOffset = Math.max(0, Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+  const slice = list.slice(minerOffset, minerOffset + PAGE_SIZE);
+  document.getElementById('minerRows').innerHTML = slice.length
+    ? slice.map((m, i) => {
+        const origIdx = allMiners.indexOf(m);
+        return `<tr><td>${minerOffset + i + 1}</td><td><a class="txlink" href="https://quantacore.live/?addr=${encodeURIComponent(m.address)}" target="_blank" rel="noopener">${esc(m.address)}</a></td><td>${m.round_shares}</td><td>${m.total_shares}</td><td style="color:#7ce8ff">${esc(m.pending_qcr || '0.00000000')}</td><td class="warn">${esc(m.owed_qcr)}</td><td class="ok">${esc(m.paid_qcr || '0.00000000')}</td><td><button class="sec mini" onclick="shareMinerIdx(${origIdx})">&#120143; Share</button></td></tr>`;
+      }).join('')
+    : '<tr><td colspan="8">No miners match this filter.</td></tr>';
+  document.getElementById('minerInfo').textContent = total ? `Showing ${minerOffset+1}-${Math.min(minerOffset+PAGE_SIZE, total)} of ${total}` : '0 miners';
+  document.getElementById('minerPrev').disabled = minerOffset <= 0;
+  document.getElementById('minerNext').disabled = minerOffset + PAGE_SIZE >= total;
+}
+
+window.setMinerFilter = function(key) {
+  minerFilter = key;
+  minerOffset = 0;
+  renderMiners();
+};
+
+window.minerPage = function(dir) {
+  const total = getFilteredMiners().length;
+  minerOffset = Math.max(0, Math.min(minerOffset + dir * PAGE_SIZE, Math.max(0, total - 1)));
+  renderMiners();
+};
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function copyText(text, btn) {
@@ -1164,9 +1224,7 @@ async function refreshPool() {
     document.getElementById('pFee').textContent = d.fee_pct.toFixed(1) + '%';
     document.getElementById('pFactor').textContent = d.share_factor + 'x easy';
     allMiners = d.miners || [];
-    document.getElementById('minerRows').innerHTML = allMiners.length
-      ? allMiners.map((m, i) => `<tr><td><a class="txlink" href="https://quantacore.live/?addr=${encodeURIComponent(m.address)}" target="_blank" rel="noopener">${esc(m.address)}</a></td><td>${m.round_shares}</td><td>${m.total_shares}</td><td style="color:#7ce8ff">${esc(m.pending_qcr || '0.00000000')}</td><td class="warn">${esc(m.owed_qcr)}</td><td class="ok">${esc(m.paid_qcr || '0.00000000')}</td><td><button class="sec mini" onclick="shareMinerIdx(${i})">&#120143; Share</button></td></tr>`).join('')
-      : '<tr><td colspan="7">No shares submitted yet.</td></tr>';
+    renderMiners();
     allPayouts = d.recent_payouts || [];
     allBlocks = d.recent_blocks || [];
     renderPayouts();

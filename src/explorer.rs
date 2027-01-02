@@ -421,7 +421,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
-        "version": "0.14.9",
+        "version": "0.15.0",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),
@@ -1229,6 +1229,7 @@ fn render_index_html() -> String {
       </a>
     </div>
     <div class="hero-links">
+      <a href="/faucet">Try Free Faucet (10 QCR)</a>
       <a href="https://x.com/QuantaCore_QCR" target="_blank" rel="noopener">X (@QuantaCore_QCR)</a>
       <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener">Telegram</a>
       <a href="https://github.com/vinodsinghmylifeview-png/quantacore" target="_blank" rel="noopener">GitHub</a>

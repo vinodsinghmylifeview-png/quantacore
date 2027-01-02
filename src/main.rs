@@ -172,6 +172,36 @@ enum Commands {
         #[arg(long)]
         threads: Option<usize>,
     },
+    /// Run the built-in rate-limited HTTP Mini Faucet (`/faucet`, funded by a separate wallet).
+    Faucet {
+        /// Faucet data directory (use a separate dir alongside a running node).
+        #[arg(long, default_value = "./faucet-data")]
+        data_dir: PathBuf,
+        /// HTTP bind address (keep on loopback behind Caddy!).
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        bind: String,
+        /// Running P2P node address to sync from and broadcast faucet transactions to.
+        #[arg(long, default_value = "127.0.0.1:9333")]
+        peer: String,
+        /// Dedicated low-balance faucet wallet JSON path.
+        #[arg(long, default_value = "./faucet-wallet.json")]
+        wallet: PathBuf,
+        /// Optional wallet password (prefer `FAUCET_WALLET_PASSWORD` env var for systemd).
+        #[arg(long)]
+        password: Option<String>,
+        /// Network profile.
+        #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
+        network: CliNetwork,
+        /// Amount dispensed per welcome claim (QCR).
+        #[arg(long, default_value = "10")]
+        claim_qcr: String,
+        /// Maximum total dispensed per UTC day (QCR).
+        #[arg(long, default_value = "250")]
+        daily_cap_qcr: String,
+        /// Network fee per faucet transaction (QCR).
+        #[arg(long, default_value = "0.01")]
+        fee_qcr: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -818,6 +848,34 @@ fn main() -> Result<()> {
             threads,
         } => {
             quantacore::pool::run_pool_miner(&pool, &address, threads)?;
+        }
+
+        Commands::Faucet {
+            data_dir,
+            bind,
+            peer,
+            wallet,
+            password,
+            network,
+            claim_qcr,
+            daily_cap_qcr,
+            fee_qcr,
+        } => {
+            let pw = match password.or_else(|| std::env::var("FAUCET_WALLET_PASSWORD").ok()) {
+                Some(p) if !p.is_empty() => p,
+                _ => rpassword::prompt_password("Faucet wallet password: ")?,
+            };
+            quantacore::faucet::run_faucet(
+                &data_dir,
+                &bind,
+                &peer,
+                &wallet,
+                &pw,
+                network.into(),
+                &claim_qcr,
+                &daily_cap_qcr,
+                &fee_qcr,
+            )?;
         }
     }
 

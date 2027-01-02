@@ -8,6 +8,7 @@ pub mod block;
 pub mod chain;
 pub mod crypto;
 pub mod explorer;
+pub mod faucet;
 pub mod miner;
 pub mod p2p;
 pub mod p2p_crypto;

@@ -717,12 +717,21 @@ pub fn handle_peer_connection(
                 let guard = shared.lock().expect("node state poisoned");
                 let count = max_count.min(MAX_SYNC_BATCH) as usize;
                 let start = start_height as usize;
-                let blocks = if start < guard.chain.blocks.len() {
+                let mut blocks = Vec::new();
+                if start < guard.chain.blocks.len() {
                     let end = (start + count).min(guard.chain.blocks.len());
-                    guard.chain.blocks[start..end].to_vec()
-                } else {
-                    Vec::new()
-                };
+                    let mut approx_bytes = 0usize;
+                    // Keep each P2P batch comfortably under MAX_FRAME_BYTES even with JSON overhead,
+                    // while always sending at least 1 block so large payout blocks never stall sync.
+                    for blk in &guard.chain.blocks[start..end] {
+                        let blk_bytes: usize = blk.transactions.iter().map(|t| t.serialized_size()).sum();
+                        if !blocks.is_empty() && approx_bytes.saturating_add(blk_bytes) > 2 * 1024 * 1024 {
+                            break;
+                        }
+                        approx_bytes = approx_bytes.saturating_add(blk_bytes);
+                        blocks.push(blk.clone());
+                    }
+                }
                 WireMessage::Blocks { blocks }
             }
             WireMessage::NewBlock { block } => {

@@ -25,8 +25,9 @@ use crate::crypto::domain_hash;
 use crate::params::Network;
 
 const HANDSHAKE_VERSION: u8 = 1;
-/// Hard frame size limit (8 MiB) to protect nodes from memory-exhaustion DoS.
-const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Hard frame size limit (32 MiB) so full post-quantum payout blocks serialized as JSON
+/// (up to ~2.5 MiB binary × ~4x JSON overhead) always transfer cleanly over P2P sync.
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum TransportError {

@@ -161,6 +161,12 @@ impl Wallet {
             return Err(WalletError::DecryptFailed);
         }
 
+        if !(16..=524_288).contains(&ks.kdf_mem_kib)
+            || !(1..=32).contains(&ks.kdf_time_cost)
+            || !(1..=16).contains(&ks.kdf_lanes)
+        {
+            return Err(WalletError::KdfFailed);
+        }
         let mut key = derive_key(password, &salt, ks.kdf_mem_kib, ks.kdf_time_cost, ks.kdf_lanes)?;
         let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| WalletError::KdfFailed)?;
         key.zeroize();

@@ -191,9 +191,19 @@ impl Blockchain {
             return Err(ChainError::BadGenesis);
         }
 
+        let total_blks = blocks.len();
         chain.apply_genesis(blocks[0].clone())?;
-        for blk in blocks.into_iter().skip(1) {
-            chain.apply_block_internal(blk, false)?;
+        for (idx, blk) in blocks.into_iter().skip(1).enumerate() {
+            // Fast Merkle-root check on every historical block; full PoW/sig verification
+            // on the trailing 5 blocks catches recent disk tampering without slow startup.
+            let verify_full = idx + 1 + 5 >= total_blks;
+            if !verify_full {
+                let expected_mr = Block::compute_merkle_root(&blk.transactions);
+                if blk.header.merkle_root != expected_mr {
+                    return Err(ChainError::BadMerkleRoot);
+                }
+            }
+            chain.apply_block_internal(blk, verify_full)?;
         }
 
         for tx in mempool_txs {
@@ -567,21 +577,9 @@ impl Blockchain {
         Ok(txid)
     }
 
-    /// Validates a transaction (including mempool size cap and min relay fee)
-    /// and inserts it into the mempool.
+    /// Validates a transaction (including mempool size cap with lowest-fee eviction
+    /// and min relay fee) and inserts it into the mempool.
     pub fn add_to_mempool(&mut self, tx: Transaction) -> Result<(), ChainError> {
-        if self.mempool.len() >= MAX_MEMPOOL_TXS {
-            return Err(ChainError::MempoolFull(format!(
-                "max {MAX_MEMPOOL_TXS} transactions"
-            )));
-        }
-        let current_bytes: usize = self.mempool.iter().map(|t| t.serialized_size()).sum();
-        let tx_bytes = tx.serialized_size();
-        if current_bytes.saturating_add(tx_bytes) > MAX_MEMPOOL_BYTES {
-            return Err(ChainError::MempoolFull(format!(
-                "max {MAX_MEMPOOL_BYTES} bytes"
-            )));
-        }
         let txid = tx.txid();
         if self.mempool.iter().any(|t| t.txid() == txid) {
             return Err(ChainError::AlreadyInMempool);
@@ -607,6 +605,43 @@ impl Blockchain {
             .collect();
         if tx.inputs.iter().any(|i| mempool_spent.contains(&i.prevout)) {
             return Err(ChainError::DoubleSpend);
+        }
+
+        // If mempool is full, evict lowest-fee transaction(s) if the incoming tx pays more.
+        let tx_bytes = tx.serialized_size();
+        while self.mempool.len() >= MAX_MEMPOOL_TXS
+            || self
+                .mempool
+                .iter()
+                .map(|t| t.serialized_size())
+                .sum::<usize>()
+                .saturating_add(tx_bytes)
+                > MAX_MEMPOOL_BYTES
+        {
+            let lowest = self
+                .mempool
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let f = t
+                        .inputs
+                        .iter()
+                        .filter_map(|inp| self.utxos.get(&inp.prevout).map(|u| u.output.amount))
+                        .sum::<u64>()
+                        .saturating_sub(t.total_output().unwrap_or(0));
+                    (i, f)
+                })
+                .min_by_key(|&(_, f)| f);
+            match lowest {
+                Some((idx, min_fee)) if fee > min_fee => {
+                    self.mempool.remove(idx);
+                }
+                _ => {
+                    return Err(ChainError::MempoolFull(format!(
+                        "max {MAX_MEMPOOL_TXS} txs / {MAX_MEMPOOL_BYTES} bytes"
+                    )));
+                }
+            }
         }
 
         self.mempool.push(tx);

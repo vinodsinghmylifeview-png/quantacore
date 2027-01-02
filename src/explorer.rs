@@ -11,10 +11,11 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::chain::Blockchain;
 use crate::crypto::{algo_name, Address};
@@ -77,13 +78,43 @@ pub fn run_explorer(
     println!("  Wallet    : http://{bind_addr}/wallet");
     println!("  API       : /api/status | /api/blocks | /api/block/<h> | /api/miners | /api/address/<qcr1...> | /api/utxos/<qcr1...> | /api/tx/submit | /api/search/<q>");
 
+    const MAX_HTTP_CONNS: usize = 64;
+    const MAX_HTTP_PER_IP: usize = 16;
+    let active_total = Arc::new(AtomicUsize::new(0));
+    let active_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
+            if active_total.load(Ordering::Relaxed) >= MAX_HTTP_CONNS {
+                continue;
+            }
+            let conn_ip = stream.peer_addr().ok().map(|a| a.ip());
+            if let Some(ip) = conn_ip {
+                let mut map = active_per_ip.lock().unwrap();
+                let cnt = map.entry(ip).or_insert(0);
+                if *cnt >= MAX_HTTP_PER_IP {
+                    continue;
+                }
+                *cnt += 1;
+            }
+            active_total.fetch_add(1, Ordering::Relaxed);
             let dir_clone = dir.clone();
             let mirror_clone = mirror.clone();
             let peer_clone = peer_owned_opt.clone();
+            let total_clone = Arc::clone(&active_total);
+            let per_ip_clone = Arc::clone(&active_per_ip);
             std::thread::spawn(move || {
                 let _ = handle_http(stream, &dir_clone, mirror_clone, peer_clone, network);
+                total_clone.fetch_sub(1, Ordering::Relaxed);
+                if let Some(ip) = conn_ip {
+                    let mut map = per_ip_clone.lock().unwrap();
+                    if let Some(c) = map.get_mut(&ip) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            map.remove(&ip);
+                        }
+                    }
+                }
             });
         }
     }
@@ -120,11 +151,18 @@ where
 }
 
 fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut data = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end;
     loop {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Ok((String::new(), String::new(), Vec::new()));
@@ -377,7 +415,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
-        "version": "0.14.6",
+        "version": "0.14.7",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),

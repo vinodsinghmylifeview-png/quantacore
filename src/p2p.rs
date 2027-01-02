@@ -691,6 +691,7 @@ pub fn handle_peer_connection(
         }
     };
 
+    let mut announced_this_conn = 0u32;
     loop {
         let msg: WireMessage = match ch.recv_msg() {
             Ok(m) => m,
@@ -706,18 +707,42 @@ pub fn handle_peer_connection(
         let reply = match msg {
             WireMessage::Ping { nonce } => WireMessage::Pong { nonce },
             WireMessage::Announce { listen_addr } => {
-                let mut guard = shared.lock().expect("node state poisoned");
-                let added = guard.add_peer(&listen_addr);
-                if added {
-                    println!("P2P discovered peer {listen_addr} (total peers={})", guard.peers.len());
-                }
-                WireMessage::Ack {
-                    accepted: true,
-                    reason: if added {
-                        format!("registered peer {listen_addr}")
+                if announced_this_conn >= 2 {
+                    WireMessage::Ack {
+                        accepted: false,
+                        reason: "max 2 peer announcements per connection".to_string(),
+                    }
+                } else {
+                    announced_this_conn += 1;
+                    let candidate = listen_addr.trim().to_string();
+                    let reachable = is_public_peer_addr(&candidate)
+                        && candidate
+                            .parse::<std::net::SocketAddr>()
+                            .ok()
+                            .map(|sa| {
+                                TcpStream::connect_timeout(&sa, Duration::from_secs(2)).is_ok()
+                            })
+                            .unwrap_or(false);
+                    let mut guard = shared.lock().expect("node state poisoned");
+                    let added = if reachable {
+                        guard.add_peer(&candidate)
                     } else {
-                        "peer already known or ignored".to_string()
-                    },
+                        false
+                    };
+                    if added {
+                        println!(
+                            "P2P discovered reachable peer {candidate} (total peers={})",
+                            guard.peers.len()
+                        );
+                    }
+                    WireMessage::Ack {
+                        accepted: added,
+                        reason: if added {
+                            format!("registered peer {candidate}")
+                        } else {
+                            "peer unreachable, non-public, already known, or ignored".to_string()
+                        },
+                    }
                 }
             }
             WireMessage::GetPeers => {

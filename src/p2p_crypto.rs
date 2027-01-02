@@ -25,9 +25,9 @@ use crate::crypto::domain_hash;
 use crate::params::Network;
 
 const HANDSHAKE_VERSION: u8 = 1;
-/// Hard frame size limit (32 MiB) so full post-quantum payout blocks serialized as JSON
-/// (up to ~2.5 MiB binary × ~4x JSON overhead) always transfer cleanly over P2P sync.
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Hard frame size limit (12 MiB) — comfortably holds a max 2.5 MiB post-quantum block
+/// serialized as JSON while bounding worst-case per-connection memory.
+const MAX_FRAME_BYTES: usize = 12 * 1024 * 1024;
 /// Tight pre-handshake frame cap (16 KiB) so unauthenticated peers cannot trigger large allocations.
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
 
@@ -91,7 +91,7 @@ impl SecureChannel {
         let hello_bytes = serde_json::to_vec(&hello)?;
         write_raw_frame(&mut stream, &hello_bytes)?;
 
-        let server_bytes = read_raw_frame(&mut stream)?;
+        let server_bytes = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_FRAME_BYTES)?;
         let server_hello: ServerHello = serde_json::from_slice(&server_bytes)?;
 
         let peer_x_pk = X25519PublicKey::from(server_hello.x25519_pk);

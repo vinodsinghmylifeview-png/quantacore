@@ -514,11 +514,41 @@ pub fn run_pool(
     println!("  Share Factor : {share_factor}x easier than block target");
     println!("  Dashboard    : http://{bind_addr}/");
 
+    const MAX_HTTP_CONNS: usize = 64;
+    const MAX_HTTP_PER_IP: usize = 16;
+    let active_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
+            if active_total.load(std::sync::atomic::Ordering::Relaxed) >= MAX_HTTP_CONNS {
+                continue;
+            }
+            let conn_ip = stream.peer_addr().ok().map(|a| a.ip());
+            if let Some(ip) = conn_ip {
+                let mut map = active_per_ip.lock().unwrap();
+                let cnt = map.entry(ip).or_insert(0);
+                if *cnt >= MAX_HTTP_PER_IP {
+                    continue;
+                }
+                *cnt += 1;
+            }
+            active_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let shared = Arc::clone(&rt);
+            let total_clone = Arc::clone(&active_total);
+            let per_ip_clone = Arc::clone(&active_per_ip);
             std::thread::spawn(move || {
                 let _ = handle_pool_http(stream, shared);
+                total_clone.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(ip) = conn_ip {
+                    let mut map = per_ip_clone.lock().unwrap();
+                    if let Some(c) = map.get_mut(&ip) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            map.remove(&ip);
+                        }
+                    }
+                }
             });
         }
     }
@@ -526,11 +556,18 @@ pub fn run_pool(
 }
 
 fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>, Option<IpAddr>)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut data = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end;
     loop {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Ok((String::new(), String::new(), Vec::new(), None));
@@ -645,7 +682,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
             });
             miners.truncate(25);
             let json = serde_json::json!({
-                "version": "0.14.6",
+                "version": "0.14.7",
                 "network": guard.network.name(),
                 "height": guard.chain.height(),
                 "pool_address": guard.pool_address.encode(),

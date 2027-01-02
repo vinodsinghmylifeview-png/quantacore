@@ -319,6 +319,10 @@ fn handle_http(
             let (s, ct, b) = handle_peers(data_dir, &mirror, &peer_addr, network);
             (s, ct, b.into_bytes())
         }
+        "/api/node-heroes" => {
+            let (s, ct, b) = handle_node_heroes();
+            (s, ct, b.into_bytes())
+        }
         "/api/tx/submit" if method.eq_ignore_ascii_case("POST") => {
             let (s, ct, b) = handle_tx_submit(data_dir, &mirror, &peer_addr, &req_body);
             (s, ct, b.into_bytes())
@@ -421,7 +425,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
-        "version": "0.15.2",
+        "version": "0.15.3",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),
@@ -1324,6 +1328,25 @@ fn render_index_html() -> String {
     </div>
   </div>
 
+  <div class="card" style="margin-top:14px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+      <div>
+        <div class="k" style="margin-bottom:2px;">Volunteer Node Heroes (Decentralization Hall of Fame)</div>
+        <div style="font-size:12px;color:#8b949e;">Independent operators keeping the QuantaCore network resilient &amp; decentralized.</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener" style="font-size:12px;background:#15803d;border:1px solid #22c55e;color:#fff;text-decoration:none;padding:6px 11px;border-radius:8px;font-weight:600;">+ Submit Node (Telegram)</a>
+        <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/nodes/heroes.json" target="_blank" rel="noopener" style="font-size:12px;background:#212b3d;border:1px solid #303d55;color:#e6edf3;text-decoration:none;padding:6px 11px;border-radius:8px;font-weight:600;">GitHub PR &rarr;</a>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Status</th><th>Operator</th><th>Country</th><th>Node Address (Peer)</th><th>Role</th><th>Since</th></tr></thead>
+        <tbody id="heroRows"><tr><td colspan="6">Loading node heroes...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
   <div class="footer">
     <div class="footer-links">
       <a href="https://x.com/QuantaCore_QCR" target="_blank" rel="noopener">X (@QuantaCore_QCR)</a>
@@ -1547,11 +1570,104 @@ async function doSearch() {
   }
 })();
 
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function refreshHeroes() {
+  try {
+    const d = await fetch('/api/node-heroes').then(r => r.json());
+    const rows = d.heroes || [];
+    document.getElementById('heroRows').innerHTML = rows.length
+      ? rows.map(h => {
+          const st = h.online ? '<span class="ok">&#9679; ONLINE</span>' : '<span style="color:#e3b341;">&#9679; OFFLINE</span>';
+          const safeLink = (h.link && h.link.startsWith('https://')) ? h.link : '';
+          const op = safeLink ? `<a href="${escHtml(safeLink)}" target="_blank" rel="noopener" style="color:#5ad2ff;text-decoration:none;">${escHtml(h.handle)}</a>` : escHtml(h.handle);
+          return `<tr><td>${st}</td><td>${op}</td><td>${escHtml(h.country || '-')}</td><td class="mono">${escHtml(h.addr)} <button class="copy-btn" onclick="copyVal('${escHtml(h.addr)}', this)">Copy</button></td><td>${escHtml(h.role || 'Volunteer Seed')}</td><td>${escHtml(h.since || '-')}</td></tr>`;
+        }).join('')
+      : '<tr><td colspan="6">Be the first volunteer seed node hero!</td></tr>';
+  } catch {}
+}
+
+refreshHeroes();
+setInterval(refreshHeroes, 30000);
 refresh();
 setInterval(refresh, 3000);
 </script>
 </body>
 </html>"##.to_string()
+}
+
+fn handle_node_heroes() -> (u16, &'static str, String) {
+    #[derive(serde::Deserialize)]
+    struct RawHero {
+        handle: String,
+        #[serde(default)]
+        country: String,
+        addr: String,
+        #[serde(default)]
+        role: String,
+        #[serde(default)]
+        since: String,
+        #[serde(default)]
+        link: String,
+    }
+
+    static HERO_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, String)>>> =
+        std::sync::OnceLock::new();
+    let cache = HERO_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached_json)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return (200, "application/json", cached_json.clone());
+            }
+        }
+    }
+
+    let raw_text = ["nodes/heroes.json", "/opt/quantacore/nodes/heroes.json"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| "[]".to_string());
+    let entries: Vec<RawHero> = serde_json::from_str(&raw_text).unwrap_or_default();
+
+    let mut out = Vec::new();
+    for h in entries.into_iter().take(50) {
+        let addr_clean = h.addr.trim().to_string();
+        if !crate::p2p::is_public_peer_addr(&addr_clean) {
+            continue;
+        }
+        let online = addr_clean
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(1500)).is_ok())
+            .unwrap_or(false);
+        let link = if h.link.starts_with("https://") {
+            h.link
+        } else {
+            String::new()
+        };
+        out.push(serde_json::json!({
+            "handle": h.handle,
+            "country": h.country,
+            "addr": addr_clean,
+            "role": if h.role.is_empty() { "Volunteer Seed".to_string() } else { h.role },
+            "since": h.since,
+            "link": link,
+            "online": online
+        }));
+    }
+
+    let json = serde_json::json!({
+        "count": out.len(),
+        "online_count": out.iter().filter(|v| v["online"].as_bool().unwrap_or(false)).count(),
+        "heroes": out
+    })
+    .to_string();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), json.clone()));
+    }
+    (200, "application/json", json)
 }
 
 #[cfg(test)]

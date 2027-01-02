@@ -522,7 +522,7 @@ fn handle_faucet_http(mut stream: TcpStream, rt: Arc<Mutex<FaucetRuntime>>) -> s
             let remaining = guard.state.remaining_today(daily_cap, now);
             let bal = guard.chain.balance_of(&guard.wallet.address());
             let json = serde_json::json!({
-                "version": "0.15.2",
+                "version": "0.15.3",
                 "network": guard.network.name(),
                 "height": guard.chain.height(),
                 "faucet_address": guard.wallet.address().encode(),

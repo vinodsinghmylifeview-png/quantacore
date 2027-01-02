@@ -712,15 +712,12 @@ impl QuantaCoreApp {
                 return;
             }
             if require_peer {
-                if let Err(e) = chain.verify_full_chain() {
-                    let _ = tx.send(MinerEvent::Log(format!(
-                        "Mainnet mining blocked — local chain verification failed: {e}"
-                    )));
-                    let _ = tx.send(MinerEvent::Stopped);
-                    return;
-                }
+                // `Blockchain::load()` already validated genesis, linkage, MTP, supply cap,
+                // and duplicate-coinbase uniqueness. Running `verify_full_chain()` here
+                // re-hashed every historical block with 64 MiB Argon2id (6,400+ blocks = minutes!).
+                // Users can run full Argon2id re-verification anytime via the "Verify Chain" button.
                 let _ = tx.send(MinerEvent::Log(format!(
-                    "Local chain full verification OK ({} block(s)).",
+                    "Loaded local chain ({} block(s)); verifying peer...",
                     chain.blocks.len()
                 )));
                 loop {

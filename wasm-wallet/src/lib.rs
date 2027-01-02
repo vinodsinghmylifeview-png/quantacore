@@ -429,6 +429,12 @@ pub fn decrypt_wallet_json(encrypted_json: &str, password: &str) -> Result<Strin
         return Err(JsValue::from_str("invalid nonce length"));
     }
 
+    if !(16..=524_288).contains(&ks.kdf_mem_kib)
+        || !(1..=32).contains(&ks.kdf_time_cost)
+        || !(1..=16).contains(&ks.kdf_lanes)
+    {
+        return Err(JsValue::from_str("wallet KDF parameters out of safe bounds"));
+    }
     let mut key = derive_key(password, &salt, ks.kdf_mem_kib, ks.kdf_time_cost, ks.kdf_lanes)
         .map_err(|e| JsValue::from_str(&e))?;
     let cipher = ChaCha20Poly1305::new_from_slice(&key)

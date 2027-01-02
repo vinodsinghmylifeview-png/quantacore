@@ -45,10 +45,19 @@ struct PayoutRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PendingBlock {
+    height: u64,
+    hash: String,
+    credits: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PoolState {
     round_shares: HashMap<String, u64>,
     total_shares: HashMap<String, u64>,
     owed_quanta: HashMap<String, u64>,
+    #[serde(default)]
+    pending_blocks: Vec<PendingBlock>,
     #[serde(default)]
     paid_quanta: HashMap<String, u64>,
     #[serde(default)]
@@ -148,8 +157,61 @@ impl PoolRuntime {
             }
         }
         if changed {
+            self.settle_pending_blocks();
             self.refresh_job();
         }
+    }
+
+    /// Matures pending block credits into spendable `owed_quanta` after `coinbase_maturity()`
+    /// confirmations, and automatically discards orphaned blocks after a reorg.
+    fn settle_pending_blocks(&mut self) {
+        if self.state.pending_blocks.is_empty() {
+            return;
+        }
+        let maturity = self.network.coinbase_maturity();
+        let tip_h = self.chain.height();
+        let mut remaining = Vec::new();
+        let mut changed = false;
+
+        for pb in std::mem::take(&mut self.state.pending_blocks) {
+            let idx = pb.height as usize;
+            if idx >= self.chain.blocks.len() {
+                remaining.push(pb);
+                continue;
+            }
+            let canonical_hash = hex::encode(self.chain.blocks[idx].hash());
+            if canonical_hash != pb.hash {
+                println!(
+                    "Pool pending block #{} orphaned by reorg (hash {} != {}); credits rolled back.",
+                    pb.height,
+                    &pb.hash[..pb.hash.len().min(12)],
+                    &canonical_hash[..canonical_hash.len().min(12)]
+                );
+                changed = true;
+                continue;
+            }
+            if tip_h.saturating_sub(pb.height) >= maturity {
+                for (addr, q) in pb.credits {
+                    *self.state.owed_quanta.entry(addr).or_insert(0) += q;
+                }
+                println!("Pool block #{} matured ({maturity} conf) — credits moved to Owed.", pb.height);
+                changed = true;
+            } else {
+                remaining.push(pb);
+            }
+        }
+        self.state.pending_blocks = remaining;
+        if changed {
+            self.save_state();
+        }
+    }
+
+    fn pending_for(&self, addr: &str) -> u64 {
+        self.state
+            .pending_blocks
+            .iter()
+            .filter_map(|pb| pb.credits.get(addr).copied())
+            .sum()
     }
 
     fn submit_share(&mut self, job_id: u64, nonce: u64, miner_addr_str: &str) -> (u16, String) {
@@ -226,26 +288,29 @@ impl PoolRuntime {
                 block_height = Some(blk_h);
                 let _ = self.chain.add_block(candidate);
 
-                // Distribute block reward proportionally across current round shares.
+                // Hold block reward credits in `pending_blocks` until coinbase_maturity() confirmations
+                // so orphaned blocks after a reorg are automatically rolled back with zero pool loss.
                 let total_round: u64 = self.state.round_shares.values().sum();
                 let fee_quanta = ((reward as f64) * (self.fee_pct / 100.0)).round() as u64;
                 let distributable = reward.saturating_sub(fee_quanta);
+                let mut credits: HashMap<String, u64> = HashMap::new();
                 if total_round > 0 {
                     for (addr, sh) in &self.state.round_shares {
                         let payout = ((distributable as u128) * (*sh as u128)
                             / (total_round as u128)) as u64;
                         if payout > 0 {
-                            *self.state.owed_quanta.entry(addr.clone()).or_insert(0) += payout;
+                            *credits.entry(addr.clone()).or_insert(0) += payout;
                         }
                     }
                 }
                 if fee_quanta > 0 {
-                    *self
-                        .state
-                        .owed_quanta
-                        .entry(self.pool_address.encode())
-                        .or_insert(0) += fee_quanta;
+                    *credits.entry(self.pool_address.encode()).or_insert(0) += fee_quanta;
                 }
+                self.state.pending_blocks.push(PendingBlock {
+                    height: blk_h,
+                    hash: blk_hash.clone(),
+                    credits,
+                });
 
                 self.state.blocks_found.insert(
                     0,
@@ -611,6 +676,12 @@ fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>
 
     let mut body = data[header_end..].to_vec();
     while body.len() < cl {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             break;
@@ -670,6 +741,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
                         "round_shares": guard.state.round_shares.get(addr).copied().unwrap_or(0),
                         "total_shares": tot,
                         "owed_qcr": format_qcr(guard.state.owed_quanta.get(addr).copied().unwrap_or(0)),
+                        "pending_qcr": format_qcr(guard.pending_for(addr)),
                         "paid_qcr": format_qcr(guard.state.paid_quanta.get(addr).copied().unwrap_or(0))
                     })
                 })
@@ -682,7 +754,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
             });
             miners.truncate(25);
             let json = serde_json::json!({
-                "version": "0.14.7",
+                "version": "0.14.8",
                 "network": guard.network.name(),
                 "height": guard.chain.height(),
                 "pool_address": guard.pool_address.encode(),
@@ -951,8 +1023,8 @@ fn render_pool_html() -> String {
     <div class="k">Pool Miners Leaderboard</div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Owed (QCR)</th><th>Paid (QCR)</th><th>Share</th></tr></thead>
-        <tbody id="minerRows"><tr><td colspan="6">No shares submitted yet.</td></tr></tbody>
+        <thead><tr><th>Address</th><th>Round</th><th>Total</th><th>Pending (QCR)</th><th>Owed (QCR)</th><th>Paid (QCR)</th><th>Share</th></tr></thead>
+        <tbody id="minerRows"><tr><td colspan="7">No shares submitted yet.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -1093,8 +1165,8 @@ async function refreshPool() {
     document.getElementById('pFactor').textContent = d.share_factor + 'x easy';
     allMiners = d.miners || [];
     document.getElementById('minerRows').innerHTML = allMiners.length
-      ? allMiners.map((m, i) => `<tr><td><a class="txlink" href="https://quantacore.live/?addr=${encodeURIComponent(m.address)}" target="_blank" rel="noopener">${esc(m.address)}</a></td><td>${m.round_shares}</td><td>${m.total_shares}</td><td class="warn">${esc(m.owed_qcr)}</td><td class="ok">${esc(m.paid_qcr || '0.00000000')}</td><td><button class="sec mini" onclick="shareMinerIdx(${i})">&#120143; Share</button></td></tr>`).join('')
-      : '<tr><td colspan="6">No shares submitted yet.</td></tr>';
+      ? allMiners.map((m, i) => `<tr><td><a class="txlink" href="https://quantacore.live/?addr=${encodeURIComponent(m.address)}" target="_blank" rel="noopener">${esc(m.address)}</a></td><td>${m.round_shares}</td><td>${m.total_shares}</td><td style="color:#7ce8ff">${esc(m.pending_qcr || '0.00000000')}</td><td class="warn">${esc(m.owed_qcr)}</td><td class="ok">${esc(m.paid_qcr || '0.00000000')}</td><td><button class="sec mini" onclick="shareMinerIdx(${i})">&#120143; Share</button></td></tr>`).join('')
+      : '<tr><td colspan="7">No shares submitted yet.</td></tr>';
     allPayouts = d.recent_payouts || [];
     allBlocks = d.recent_blocks || [];
     renderPayouts();

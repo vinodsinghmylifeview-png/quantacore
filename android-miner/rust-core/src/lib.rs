@@ -461,6 +461,12 @@ pub fn decrypt_wallet_str(encrypted_json: &str, password: &str) -> String {
         Ok(v) => v,
         Err(_) => return err_json("invalid ciphertext"),
     };
+    if !(16..=524_288).contains(&ks.kdf_mem_kib)
+        || !(1..=32).contains(&ks.kdf_time_cost)
+        || !(1..=16).contains(&ks.kdf_lanes)
+    {
+        return err_json("wallet KDF parameters out of safe bounds");
+    }
     let mut key = match derive_key(password, &salt, ks.kdf_mem_kib, ks.kdf_time_cost, ks.kdf_lanes) {
         Ok(k) => k,
         Err(e) => return err_json(e),

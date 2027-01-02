@@ -190,6 +190,18 @@ pub fn put_mempool_tx(data_dir: &Path, tx: &Transaction) -> Result<(), StorageEr
     Ok(())
 }
 
+/// Removes a single evicted mempool transaction from disk in **O(1)** time.
+pub fn remove_mempool_tx(data_dir: &Path, txid: &Hash32) -> Result<(), StorageError> {
+    let db = open_db(data_dir)?;
+    let write_txn = db.begin_write()?;
+    {
+        let mut mp_tbl = write_txn.open_table(MEMPOOL_TABLE)?;
+        mp_tbl.remove(txid)?;
+    }
+    write_txn.commit()?;
+    Ok(())
+}
+
 /// Reads only the mempool table (fast O(mempool_size) refresh without reloading blocks).
 pub fn load_mempool(data_dir: &Path) -> Result<Vec<Transaction>, StorageError> {
     let db = open_db(data_dir)?;

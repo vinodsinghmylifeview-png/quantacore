@@ -209,6 +209,12 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String,
 
     let mut body = data[header_end..].to_vec();
     while body.len() < content_length {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             break;
@@ -415,7 +421,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
-        "version": "0.14.7",
+        "version": "0.14.8",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),

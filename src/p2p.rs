@@ -715,12 +715,16 @@ pub fn handle_peer_connection(
                 } else {
                     announced_this_conn += 1;
                     let candidate = listen_addr.trim().to_string();
+                    // Only probe the announced port if its IP matches the connecting peer's own IP,
+                    // preventing outbound SSRF / connection-bounce abuse.
                     let reachable = is_public_peer_addr(&candidate)
                         && candidate
                             .parse::<std::net::SocketAddr>()
                             .ok()
                             .map(|sa| {
-                                TcpStream::connect_timeout(&sa, Duration::from_secs(2)).is_ok()
+                                peer_ip.map(|pip| pip == sa.ip()).unwrap_or(false)
+                                    && TcpStream::connect_timeout(&sa, Duration::from_secs(2))
+                                        .is_ok()
                             })
                             .unwrap_or(false);
                     let mut guard = shared.lock().expect("node state poisoned");

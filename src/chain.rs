@@ -634,7 +634,8 @@ impl Blockchain {
                 .min_by_key(|&(_, f)| f);
             match lowest {
                 Some((idx, min_fee)) if fee > min_fee => {
-                    self.mempool.remove(idx);
+                    let evicted = self.mempool.remove(idx);
+                    let _ = storage::remove_mempool_tx(&self.data_dir, &evicted.txid());
                 }
                 _ => {
                     return Err(ChainError::MempoolFull(format!(

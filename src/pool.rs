@@ -9,10 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,9 +78,30 @@ struct PoolRuntime {
     state: PoolState,
     job: ActiveJob,
     next_job_id: u64,
+    submit_rate: HashMap<IpAddr, (Instant, u32)>,
 }
 
+const POOL_SUBMIT_WINDOW: Duration = Duration::from_secs(10);
+const POOL_SUBMIT_MAX_PER_WINDOW: u32 = 12;
+
 impl PoolRuntime {
+    fn check_submit_rate(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        if self.submit_rate.len() > 2048 {
+            self.submit_rate
+                .retain(|_, (start, _)| now.duration_since(*start) < POOL_SUBMIT_WINDOW * 2);
+        }
+        let entry = self.submit_rate.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= POOL_SUBMIT_WINDOW {
+            *entry = (now, 1);
+            true
+        } else if entry.1 >= POOL_SUBMIT_MAX_PER_WINDOW {
+            false
+        } else {
+            entry.1 += 1;
+            true
+        }
+    }
     fn save_state(&self) {
         let path = self.data_dir.join(POOL_STATE_FILE);
         if let Ok(json) = serde_json::to_string_pretty(&self.state) {
@@ -150,7 +171,7 @@ impl PoolRuntime {
                     .to_string(),
             );
         }
-        if !self.job.seen_nonces.insert(nonce) {
+        if self.job.seen_nonces.contains(&nonce) {
             return (
                 400,
                 serde_json::json!({ "ok": false, "error": "duplicate share nonce" }).to_string(),
@@ -167,6 +188,14 @@ impl PoolRuntime {
                 400,
                 serde_json::json!({ "ok": false, "error": "share does not meet target" })
                     .to_string(),
+            );
+        }
+
+        // Only reserve the nonce AFTER the share passes Argon2id PoW validation.
+        if !self.job.seen_nonces.insert(nonce) {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "duplicate share nonce" }).to_string(),
             );
         }
 
@@ -456,6 +485,7 @@ pub fn run_pool(
             seen_nonces: HashSet::new(),
         },
         next_job_id: 2,
+        submit_rate: HashMap::new(),
     }));
 
     // Background sync loop keeps the pool job fresh every 3 seconds.
@@ -487,7 +517,7 @@ pub fn run_pool(
     Ok(())
 }
 
-fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
+fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>, Option<IpAddr>)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut data = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
@@ -495,7 +525,7 @@ fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>
     loop {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            return Ok((String::new(), String::new(), Vec::new()));
+            return Ok((String::new(), String::new(), Vec::new(), None));
         }
         data.extend_from_slice(&chunk[..n]);
         if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -513,6 +543,14 @@ fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>
     let mut parts = head.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
+    let forwarded_ip: Option<IpAddr> = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("x-forwarded-for") {
+            v.split(',').next()?.trim().parse().ok()
+        } else {
+            None
+        }
+    });
     let cl: usize = head
         .lines()
         .find_map(|l| {
@@ -535,11 +573,13 @@ fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(cl);
-    Ok((method, path, body))
+    Ok((method, path, body, forwarded_ip))
 }
 
 fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::io::Result<()> {
-    let (method, path, req_body) = read_http(&mut stream)?;
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let (method, path, req_body, forwarded_ip) = read_http(&mut stream)?;
+    let client_ip = forwarded_ip.or(peer_ip);
     if path.is_empty() {
         return Ok(());
     }
@@ -627,6 +667,35 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
             .to_string();
             (200, "application/json", json.into_bytes())
         }
+        "/api/pool/owed" => {
+            let guard = rt.lock().unwrap();
+            let pool_addr_str = guard.pool_address.encode();
+            let mut owed_list: Vec<(u64, serde_json::Value)> = guard
+                .state
+                .owed_quanta
+                .iter()
+                .filter(|(addr, &q)| q > 0 && *addr != &pool_addr_str)
+                .map(|(addr, &q)| {
+                    (
+                        q,
+                        serde_json::json!({
+                            "address": addr,
+                            "owed_qcr": format_qcr(q),
+                            "paid_qcr": format_qcr(guard.state.paid_quanta.get(addr).copied().unwrap_or(0))
+                        }),
+                    )
+                })
+                .collect();
+            owed_list.sort_by(|a, b| b.0.cmp(&a.0));
+            let miners: Vec<serde_json::Value> = owed_list.into_iter().map(|(_, v)| v).collect();
+            let json = serde_json::json!({
+                "pool_address": pool_addr_str,
+                "count": miners.len(),
+                "miners": miners
+            })
+            .to_string();
+            (200, "application/json", json.into_bytes())
+        }
         "/api/pool/submit" if method.eq_ignore_ascii_case("POST") => {
             #[derive(Deserialize)]
             struct ShareReq {
@@ -637,6 +706,21 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
             match serde_json::from_slice::<ShareReq>(&req_body) {
                 Ok(req) => {
                     let mut guard = rt.lock().unwrap();
+                    if let Some(ip) = client_ip {
+                        if !guard.check_submit_rate(ip) {
+                            return write_pool_resp(
+                                &mut stream,
+                                429,
+                                "application/json",
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "rate limit exceeded; slow down share submissions"
+                                })
+                                .to_string()
+                                .as_bytes(),
+                            );
+                        }
+                    }
                     let (s, b) = guard.submit_share(req.job_id, req.nonce, &req.address);
                     (s, "application/json", b.into_bytes())
                 }
@@ -698,11 +782,22 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
         ),
     };
 
+    write_pool_resp(&mut stream, status, ct, &body)
+}
+
+fn write_pool_resp(
+    stream: &mut TcpStream,
+    status: u16,
+    ct: &'static str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        429 => "Too Many Requests",
         _ => "Internal Server Error",
     };
     let header = format!(
@@ -710,7 +805,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
         body.len()
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(&body)?;
+    stream.write_all(body)?;
     stream.flush()
 }
 
@@ -875,7 +970,8 @@ window.shareMinerIdx = function(i) {
   const text = paid > 0
     ? `I'm mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nPaid so far: ${paid.toLocaleString()} QCR (${m.total_shares} shares)\nZero premine • Fair CPU/mobile mining`
     : `I'm mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nTotal shares: ${m.total_shares} • Owed: ${m.owed_qcr} QCR\nZero premine • Fair CPU/mobile mining`;
-  openXShare(text, `https://pool.quantacore.live/?addr=${encodeURIComponent(m.address)}`);
+  // Never embed ?addr= so new visitors always enter their own payout wallet.
+  openXShare(text, 'https://pool.quantacore.live');
 };
 window.sharePayoutIdx = function(i, btn) {
   const p = allPayouts[payOffset + i]; if (!p) return;
@@ -886,13 +982,10 @@ window.shareMinerOnX = function() {
   const addr = document.getElementById('minerAddr').value.trim();
   const idx = allMiners.findIndex(m => m.address === addr);
   if (idx >= 0) { window.shareMinerIdx(idx); return; }
-  const url = addr.startsWith('qcr1') ? `https://pool.quantacore.live/?addr=${encodeURIComponent(addr)}` : 'https://pool.quantacore.live';
-  openXShare(`Mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nZero premine • Fair CPU & mobile Argon2id mining`, url);
+  openXShare(`Mining quantum-safe #QCR (ML-DSA-65) on QuantaCore Pool!\nZero premine • Fair CPU & mobile Argon2id mining`, 'https://pool.quantacore.live');
 };
 window.copyShareLink = function(btn) {
-  const addr = document.getElementById('minerAddr').value.trim();
-  const url = addr.startsWith('qcr1') ? `https://pool.quantacore.live/?addr=${encodeURIComponent(addr)}` : 'https://pool.quantacore.live';
-  copyText(url, btn);
+  copyText('https://pool.quantacore.live', btn);
 };
 
 function renderPayouts() {
@@ -1028,12 +1121,8 @@ async function mineLoop(addr) {
   }
 }
 
-const urlAddr = new URLSearchParams(window.location.search).get('addr');
-const savedAddr = (urlAddr && urlAddr.startsWith('qcr1')) ? urlAddr.trim() : localStorage.getItem('qcr_pool_addr');
-if (savedAddr) {
-  document.getElementById('minerAddr').value = savedAddr;
-  if (urlAddr && urlAddr.startsWith('qcr1')) localStorage.setItem('qcr_pool_addr', savedAddr);
-}
+const savedAddr = localStorage.getItem('qcr_pool_addr');
+if (savedAddr) document.getElementById('minerAddr').value = savedAddr;
 refreshPool();
 setInterval(refreshPool, 5000);
 </script>

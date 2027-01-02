@@ -10,9 +10,9 @@ use thiserror::Error;
 use crate::block::{Block, BlockHeader, BLOCK_VERSION};
 use crate::crypto::{Address, Hash32};
 use crate::params::{
-    block_reward, Network, DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, MAX_BLOCK_BYTES,
-    MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TXS, MAX_REORG_DEPTH,
-    MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
+    block_reward, Network, COINBASE_UNIQUE_HEIGHT, DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH,
+    MAX_BLOCK_BYTES, MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TXS,
+    MAX_REORG_DEPTH, MAX_SUPPLY, MIN_RELAY_FEE, RETARGET_INTERVAL,
 };
 use crate::pow::{block_work, hash_meets_target, retarget_bits_at_height};
 use crate::storage::{self, StorageError, DB_FILE};
@@ -60,6 +60,10 @@ pub enum ChainError {
     MissingCoinbase,
     #[error("multiple coinbase transactions in block")]
     DuplicateCoinbase,
+    #[error("duplicate coinbase TxID already exists in chain history")]
+    DuplicateCoinbaseTxid,
+    #[error("invalid coinbase height commitment: expected {expected}, got {got}")]
+    InvalidCoinbaseHeight { expected: u64, got: u64 },
     #[error("coinbase output ({got}) exceeds allowed reward + fees ({max})")]
     ExcessiveCoinbase { got: u64, max: u64 },
     #[error("supply cap exceeded (max {MAX_SUPPLY} quanta)")]
@@ -767,6 +771,41 @@ impl Blockchain {
         }
 
         let cb_txid = coinbase.txid();
+        // BIP-34 style height commitment (activated at COINBASE_UNIQUE_HEIGHT on mainnet).
+        if expected_height >= COINBASE_UNIQUE_HEIGHT {
+            let mut expected_tag = Vec::with_capacity(15);
+            expected_tag.extend_from_slice(b"QCR-CB:");
+            expected_tag.extend_from_slice(&expected_height.to_le_bytes());
+            if coinbase.lock_time != expected_height {
+                return Err(ChainError::InvalidCoinbaseHeight {
+                    expected: expected_height,
+                    got: coinbase.lock_time,
+                });
+            }
+            if coinbase.inputs[0].signature != expected_tag {
+                return Err(ChainError::InvalidCoinbaseHeight {
+                    expected: expected_height,
+                    got: u64::MAX,
+                });
+            }
+        }
+        // BIP-30 style duplicate coinbase guard (active immediately at all heights).
+        for vout in 0..coinbase.outputs.len() {
+            let op = OutPoint {
+                txid: cb_txid,
+                vout: vout as u32,
+            };
+            if temp_utxos.contains_key(&op) {
+                return Err(ChainError::DuplicateCoinbaseTxid);
+            }
+        }
+        if self
+            .blocks
+            .iter()
+            .any(|b| b.transactions.first().map(|t| t.txid()) == Some(cb_txid))
+        {
+            return Err(ChainError::DuplicateCoinbaseTxid);
+        }
         for (vout, out) in coinbase.outputs.iter().enumerate() {
             temp_utxos.insert(
                 OutPoint {

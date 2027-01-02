@@ -909,6 +909,14 @@ fn handle_tx_submit(
                         serde_json::json!({ "error": e.to_string() }).to_string(),
                     );
                 }
+                if let Err(e) = crate::storage::put_mempool_tx(&chain.data_dir, &tx) {
+                    return (
+                        500,
+                        "application/json",
+                        serde_json::json!({ "error": format!("failed to persist mempool tx: {e}") })
+                            .to_string(),
+                    );
+                }
                 net
             }
             Err(_) => {
@@ -930,6 +938,14 @@ fn handle_tx_submit(
                         serde_json::json!({ "error": e.to_string() }).to_string(),
                     );
                 }
+                if let Err(e) = crate::storage::put_mempool_tx(&chain.data_dir, &tx) {
+                    return (
+                        500,
+                        "application/json",
+                        serde_json::json!({ "error": format!("failed to persist mempool tx: {e}") })
+                            .to_string(),
+                    );
+                }
                 net
             }
             Err(e) => {
@@ -945,14 +961,32 @@ fn handle_tx_submit(
     let txid = hex::encode(tx.txid());
     let size_bytes = tx.serialized_size();
     let mut broadcast_results = Vec::new();
+    let mut any_ok = false;
     if let Some(peer) = peer_addr {
         for (p, outcome) in broadcast_tx(&[peer.clone()], network, &tx) {
             match outcome {
-                Ok(()) => broadcast_results.push(serde_json::json!({ "peer": p, "ok": true })),
+                Ok(()) => {
+                    any_ok = true;
+                    broadcast_results.push(serde_json::json!({ "peer": p, "ok": true }));
+                }
                 Err(e) => broadcast_results.push(
                     serde_json::json!({ "peer": p, "ok": false, "error": e.to_string() }),
                 ),
             }
+        }
+        if !any_ok {
+            return (
+                502,
+                "application/json",
+                serde_json::json!({
+                    "ok": false,
+                    "error": "transaction failed to broadcast to peer node",
+                    "txid": txid,
+                    "size_bytes": size_bytes,
+                    "broadcast": broadcast_results
+                })
+                .to_string(),
+            );
         }
     }
 

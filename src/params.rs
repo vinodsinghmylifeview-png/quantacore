@@ -35,6 +35,10 @@ pub const RETARGET_INTERVAL: u64 = 10;
 /// fixing the overflow that could trap difficulty at `pow_limit_bits` (`0x1fffffff`).
 /// Blocks below this height keep the original v1 calculation so history remains valid.
 pub const RETARGET_V2_HEIGHT: u64 = 350;
+/// Activation height for mandatory coinbase height binding (`lock_time == height` and
+/// `QCR-CB:<height_le>` tag), preventing duplicate coinbase TxID collisions (BIP-34 style).
+/// Duplicate coinbase TxIDs are rejected immediately at all heights (BIP-30 style).
+pub const COINBASE_UNIQUE_HEIGHT: u64 = 7_500;
 
 /// Maximum serialized transaction size (bytes) to protect nodes from DoS.
 /// Set to 2 MiB to accommodate multi-input post-quantum ML-DSA-65 transactions

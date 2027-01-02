@@ -97,6 +97,11 @@ impl SeenCache {
         }
     }
 
+    /// Returns `true` if `id` is already in the seen cache.
+    pub fn contains(&self, id: &Hash32) -> bool {
+        self.set.contains(id)
+    }
+
     /// Inserts `id` and returns `true` if it was **not** already seen.
     pub fn mark_new(&mut self, id: Hash32) -> bool {
         if !self.set.insert(id) {
@@ -204,20 +209,37 @@ impl NodeState {
             seen_txs: SeenCache::new(MAX_SEEN_CACHE),
             defense: PeerDefense::new(),
         };
-        for p in saved.iter().chain(initial_peers.iter()) {
+        for p in initial_peers {
+            state.add_peer_initial(p);
+        }
+        for p in &saved {
             state.add_peer_memory_only(p);
         }
         state
     }
 
-    fn add_peer_memory_only(&mut self, addr: &str) -> bool {
+    fn add_peer_initial(&mut self, addr: &str) -> bool {
         let trimmed = addr.trim();
-        // Reject malformed addresses, wildcard binds, self, and duplicates to prevent table pollution.
         let Ok(sock_addr) = trimmed.parse::<std::net::SocketAddr>() else {
             return false;
         };
         if sock_addr.port() == 0
             || sock_addr.ip().is_unspecified()
+            || trimmed == self.self_addr
+            || self.peers.len() >= MAX_PEERS
+            || self.peers.iter().any(|p| p == trimmed)
+        {
+            return false;
+        }
+        self.peers.push(trimmed.to_string());
+        true
+    }
+
+    fn add_peer_memory_only(&mut self, addr: &str) -> bool {
+        let trimmed = addr.trim();
+        // Reject malformed, wildcard, loopback, private, link-local, and CGNAT addresses
+        // to prevent peer-table pollution.
+        if !is_public_peer_addr(trimmed)
             || trimmed == self.self_addr
             || self.peers.len() >= MAX_PEERS
             || self.peers.iter().any(|p| p == trimmed)
@@ -237,6 +259,31 @@ impl NodeState {
         } else {
             false
         }
+    }
+}
+
+/// Returns `true` only if `addr` parses as a routable public `ip:port` socket address
+/// (rejecting unspecified, loopback, RFC1918 private, link-local, multicast, and Tailscale CGNAT).
+pub fn is_public_peer_addr(addr: &str) -> bool {
+    let Ok(sock) = addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if sock.port() == 0 {
+        return false;
+    }
+    match sock.ip() {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !is_cgnat
+        }
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
     }
 }
 
@@ -681,19 +728,22 @@ pub fn handle_peer_connection(
             WireMessage::NewBlock { block } => {
                 let hash = block.hash();
                 let h = block.header.height;
-                let (ack, relay_peers) = {
+                let (ack, relay_peers, need_sync_peers) = {
                     let mut guard = shared.lock().expect("node state poisoned");
-                    if !guard.seen_blocks.mark_new(hash) {
+                    if guard.seen_blocks.contains(&hash) {
                         (
                             WireMessage::Ack {
                                 accepted: true,
                                 reason: "already seen".to_string(),
                             },
                             Vec::new(),
+                            Vec::new(),
                         )
                     } else {
                         match guard.chain.add_block(block.clone()) {
                             Ok(()) => {
+                                // Only mark seen after the block is genuinely accepted!
+                                guard.seen_blocks.mark_new(hash);
                                 println!(
                                     "P2P accepted block #{h} (new height={}, gossiping to {} peer(s))",
                                     guard.chain.height(),
@@ -705,6 +755,7 @@ pub fn handle_peer_connection(
                                         reason: format!("accepted block #{h}"),
                                     },
                                     guard.peers.clone(),
+                                    Vec::new(),
                                 )
                             }
                             Err(e) => {
@@ -713,19 +764,23 @@ pub fn handle_peer_connection(
                                     e,
                                     ChainError::BadHeight { .. } | ChainError::BadPrevHash
                                 );
-                                if !is_stale_race {
+                                let sync_targets = if is_stale_race {
+                                    guard.peers.clone()
+                                } else {
                                     if let Some(ip) = peer_ip {
                                         if guard.defense.record_violation(ip, PENALTY_INVALID_BLOCK) {
                                             eprintln!("Banned {ip} for repeated invalid blocks");
                                         }
                                     }
-                                }
+                                    Vec::new()
+                                };
                                 (
                                     WireMessage::Ack {
                                         accepted: false,
                                         reason: e.to_string(),
                                     },
                                     Vec::new(),
+                                    sync_targets,
                                 )
                             }
                         }
@@ -733,6 +788,29 @@ pub fn handle_peer_connection(
                 };
                 if !relay_peers.is_empty() {
                     spawn_gossip_block(relay_peers, network, block);
+                }
+                if !need_sync_peers.is_empty() {
+                    let shared_bg = Arc::clone(&shared);
+                    std::thread::spawn(move || {
+                        for p in need_sync_peers.into_iter().take(4) {
+                            let mut g = shared_bg.lock().expect("node state poisoned");
+                            if let Ok((n, reorged)) = sync_from_peer(&mut g.chain, &p) {
+                                if reorged {
+                                    println!(
+                                        "Fork recovery: reorged onto {p} ({n} blocks, height={})",
+                                        g.chain.height()
+                                    );
+                                    break;
+                                } else if n > 0 {
+                                    println!(
+                                        "Catch-up sync from {p} (+{n} blocks, height={})",
+                                        g.chain.height()
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
                 }
                 ack
             }
@@ -876,6 +954,41 @@ pub fn run_node(
     let seeds: Vec<String> = initial_peers.to_vec();
     for peer in &seeds {
         bootstrap_peer(&shared, peer);
+    }
+
+    // Periodic background sync so nodes never stay stuck on an old fork after a rejected block.
+    {
+        let bg_shared = Arc::clone(&shared);
+        let bg_seeds = seeds.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let targets: Vec<String> = {
+                let g = bg_shared.lock().expect("node state poisoned");
+                let mut list = bg_seeds.clone();
+                for p in &g.peers {
+                    if !list.contains(p) {
+                        list.push(p.clone());
+                    }
+                }
+                list
+            };
+            for peer in targets.into_iter().take(6) {
+                let mut g = bg_shared.lock().expect("node state poisoned");
+                match sync_from_peer(&mut g.chain, &peer) {
+                    Ok((n, true)) => println!(
+                        "Periodic sync: reorged onto {peer} ({n} blocks, height={})",
+                        g.chain.height()
+                    ),
+                    Ok((n, false)) if n > 0 => {
+                        println!(
+                            "Periodic sync: +{n} block(s) from {peer} (height={})",
+                            g.chain.height()
+                        )
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 
     for incoming in listener.incoming() {

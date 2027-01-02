@@ -14,8 +14,8 @@ if (-not (Test-Path $Exe)) {
     throw "quantacore.exe not found at $Exe. Build it first with: cargo build --release --locked --bin quantacore"
 }
 
-Write-Host "Fetching owed balances from $PoolUrl/api/pool/status ..." -ForegroundColor Cyan
-$status = Invoke-RestMethod -Uri "$PoolUrl/api/pool/status" -TimeoutSec 10
+Write-Host "Fetching full owed balances from $PoolUrl/api/pool/owed ..." -ForegroundColor Cyan
+$status = Invoke-RestMethod -Uri "$PoolUrl/api/pool/owed" -TimeoutSec 10
 $poolAddr = $status.pool_address
 
 $toPay = @()

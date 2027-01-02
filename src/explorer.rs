@@ -1183,9 +1183,14 @@ fn render_index_html() -> String {
   .step:hover { border-color: #5ad2ff; }
   .step-t { font-size: 13px; font-weight: 700; color: #5ad2ff; margin-bottom: 3px; }
   .step-d { font-size: 12px; color: #8b949e; }
-  .hero-links { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; }
+  .hero-links { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; align-items: center; }
   .hero-links a { color: #8b949e; text-decoration: none; }
   .hero-links a:hover { color: #5ad2ff; }
+  .faucet-pill { background: #14532d !important; border: 1px solid #22c55e; color: #86efac !important; font-weight: 700; padding: 5px 12px; border-radius: 999px; transition: background .15s, border-color .15s; }
+  .faucet-pill:hover { background: #166534 !important; border-color: #4ade80; color: #fff !important; }
+  .hdr-ctas { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .btn-faucet { font-size: 13px; background: #15803d; border: 1px solid #22c55e; color: #fff; text-decoration: none; padding: 7px 13px; border-radius: 8px; font-weight: 700; }
+  .btn-faucet:hover { background: #16a34a; }
   .prog-wrap { background: #141b29; border: 1px solid #243047; border-radius: 10px; padding: 11px 14px; margin-bottom: 16px; }
   .prog-bar { height: 8px; background: #0b0f17; border-radius: 999px; overflow: hidden; margin-top: 7px; }
   .prog-fill { height: 100%; background: linear-gradient(90deg, #5ad2ff, #56d364); border-radius: 999px; }
@@ -1201,7 +1206,7 @@ fn render_index_html() -> String {
 </head>
 <body>
 <div class="wrap">
-  <h1><img src="/logo.svg" alt="QCR" style="width:34px;height:34px;border-radius:8px;" />QuantaCore (QCR) Block Explorer <a href="/wallet" style="margin-left:auto;font-size:13px;background:#1f6feb;color:#fff;text-decoration:none;padding:7px 13px;border-radius:8px;">Open Mobile Wallet &rarr;</a></h1>
+  <h1><img src="/logo.svg" alt="QCR" style="width:34px;height:34px;border-radius:8px;" />QuantaCore (QCR) Block Explorer <span class="hdr-ctas"><a class="btn-faucet" href="/faucet">Claim 10 Free QCR &rarr;</a><a href="/wallet" style="font-size:13px;background:#1f6feb;color:#fff;text-decoration:none;padding:7px 13px;border-radius:8px;">Open Mobile Wallet &rarr;</a></span></h1>
   <div class="sub">Post-Quantum UTXO Ledger &bull; ML-DSA-65 (FIPS 204) &bull; SLH-DSA (FIPS 205) &bull; X25519 + ML-KEM-768 &bull; Argon2id PoW</div>
 
   <div class="hero">
@@ -1229,7 +1234,7 @@ fn render_index_html() -> String {
       </a>
     </div>
     <div class="hero-links">
-      <a href="/faucet">Try Free Faucet (10 QCR)</a>
+      <a class="faucet-pill" href="/faucet">Try Free Faucet (10 QCR) &rarr;</a>
       <a href="https://x.com/QuantaCore_QCR" target="_blank" rel="noopener">X (@QuantaCore_QCR)</a>
       <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener">Telegram</a>
       <a href="https://github.com/vinodsinghmylifeview-png/quantacore" target="_blank" rel="noopener">GitHub</a>

@@ -754,7 +754,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
             });
             miners.truncate(25);
             let json = serde_json::json!({
-                "version": "0.15.0",
+                "version": "0.15.2",
                 "network": guard.network.name(),
                 "height": guard.chain.height(),
                 "pool_address": guard.pool_address.encode(),

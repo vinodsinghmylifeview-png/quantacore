@@ -11,8 +11,8 @@ android {
         applicationId = "live.quantacore.miner"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.15.0"
+        versionCode = 5
+        versionName = "0.15.2"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

@@ -31,17 +31,31 @@ pub fn mine_block_cancellable(
     threads: usize,
     stop: &AtomicBool,
 ) -> Option<MineResult> {
+    mine_block_cancellable_with_counter(template, network, threads, stop, None)
+}
+
+/// Mines `template` across `threads` CPU workers while optionally incrementing an external
+/// shared hash counter after every hash for real-time GUI hashrate reporting.
+pub fn mine_block_cancellable_with_counter(
+    template: Block,
+    network: Network,
+    threads: usize,
+    stop: &AtomicBool,
+    external_hashes: Option<&AtomicU64>,
+) -> Option<MineResult> {
     let workers = threads.max(1);
     let found = AtomicBool::new(false);
     let total_hashes = AtomicU64::new(0);
     let winning_block: Mutex<Option<Block>> = Mutex::new(None);
     let start = Instant::now();
+    let flush_every = if external_hashes.is_some() { 1 } else { 4 };
 
     std::thread::scope(|scope| {
         for tid in 0..workers {
             let found_ref = &found;
             let stop_ref = stop;
             let hashes_ref = &total_hashes;
+            let ext_ref = external_hashes;
             let winner_ref = &winning_block;
             let mut candidate = template.clone();
             let step = workers as u64;
@@ -64,14 +78,20 @@ pub fn mine_block_cancellable(
                         break;
                     }
 
-                    if local_count >= 4 {
+                    if local_count >= flush_every {
                         hashes_ref.fetch_add(local_count, Ordering::Relaxed);
+                        if let Some(ext) = ext_ref {
+                            ext.fetch_add(local_count, Ordering::Relaxed);
+                        }
                         local_count = 0;
                     }
                     nonce = nonce.wrapping_add(step);
                 }
                 if local_count > 0 {
                     hashes_ref.fetch_add(local_count, Ordering::Relaxed);
+                    if let Some(ext) = ext_ref {
+                        ext.fetch_add(local_count, Ordering::Relaxed);
+                    }
                 }
             });
         }

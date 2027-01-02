@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use quantacore::chain::Blockchain;
 use quantacore::crypto::{algo_name, Address, ALGO_ML_DSA_65, ALGO_SLH_DSA_SHAKE_128F};
-use quantacore::miner::mine_block_cancellable;
 use quantacore::p2p::{
     broadcast_block, broadcast_tx, run_node, sync_from_peer, sync_from_peer_with_progress,
     sync_mempool_from_peer, verify_any_peer_and_sync,
@@ -55,6 +54,7 @@ enum MinerEvent {
         total_work: String,
         txs: usize,
     },
+    Hashrate(f64),
     RefreshNeeded,
     WaitingRetry(bool),
     Log(String),
@@ -845,8 +845,42 @@ impl QuantaCoreApp {
                 let template = chain.create_block_template(miner_addr);
                 let height = template.header.height;
                 let tx_count = template.transactions.len();
+                let _ = tx.send(MinerEvent::Log(format!(
+                    "Mining block #{height} ({tx_count} txs, {threads} thread(s))..."
+                )));
 
-                match mine_block_cancellable(template, chain.network, threads, &stop) {
+                let live_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let reporter_done = Arc::new(AtomicBool::new(false));
+                let reporter_handle = {
+                    let c = Arc::clone(&live_counter);
+                    let done = Arc::clone(&reporter_done);
+                    let stop_r = Arc::clone(&stop);
+                    let tx_r = tx.clone();
+                    std::thread::spawn(move || {
+                        let start = std::time::Instant::now();
+                        while !done.load(Ordering::Relaxed) && !stop_r.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            if done.load(Ordering::Relaxed) || stop_r.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let h = c.load(Ordering::Relaxed);
+                            let dt = start.elapsed().as_secs_f64().max(0.1);
+                            let _ = tx_r.send(MinerEvent::Hashrate(h as f64 / dt));
+                        }
+                    })
+                };
+
+                let mine_res = quantacore::miner::mine_block_cancellable_with_counter(
+                    template,
+                    chain.network,
+                    threads,
+                    &stop,
+                    Some(&live_counter),
+                );
+                reporter_done.store(true, Ordering::Relaxed);
+                let _ = reporter_handle.join();
+
+                match mine_res {
                     Some(res) => {
                         let hash_short = hex::encode(res.block.hash())[..16].to_string();
                         let bits = res.block.header.bits;
@@ -944,6 +978,7 @@ impl QuantaCoreApp {
                         "Mined #{height} | txs={txs} | {hashrate_hps:.1} H/s | hash={hash_short}"
                     ));
                 }
+                MinerEvent::Hashrate(hps) => self.last_hashrate = hps,
                 MinerEvent::RefreshNeeded => self.refresh_status(),
                 MinerEvent::WaitingRetry(w) => self.waiting_retry = w,
                 MinerEvent::Log(msg) => self.log(msg),
@@ -1222,7 +1257,7 @@ impl eframe::App for QuantaCoreApp {
                             "IDLE"
                         };
                         ui.label(format!(
-                            "{state_label}  |  Session Blocks: {}  |  Last Hashrate: {:.1} H/s",
+                            "{state_label}  |  Session Blocks: {}  |  Hashrate: {:.1} H/s",
                             self.blocks_mined_session, self.last_hashrate
                         ));
                     });

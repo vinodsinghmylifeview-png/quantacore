@@ -1206,6 +1206,28 @@ fn render_index_html() -> String {
   .footer-links { display: flex; flex-wrap: wrap; gap: 14px; }
   .footer-links a { color: #5ad2ff; text-decoration: none; }
   .footer-links a:hover { text-decoration: underline; }
+  @keyframes pulseDot { 0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(86,211,100,.6); } 50% { opacity: .85; box-shadow: 0 0 0 5px rgba(86,211,100,0); } }
+  .heroes-panel { background: linear-gradient(135deg, #0d1d2b 0%, #10192b 55%, #0d1e21 100%); border: 1px solid #235347; border-radius: 14px; padding: 16px 18px; margin-bottom: 16px; }
+  .heroes-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+  .heroes-title { font-size: 15px; font-weight: 700; color: #e6edf3; display: flex; align-items: center; gap: 8px; }
+  .heroes-count { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 999px; background: #14532d; border: 1px solid #22c55e; color: #86efac; }
+  .hero-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .hero-node { background: #0c1422; border: 1px solid #22354f; border-radius: 12px; padding: 13px 14px; display: flex; flex-direction: column; gap: 7px; transition: border-color .15s, transform .15s; }
+  .hero-node:hover { border-color: #22c55e; transform: translateY(-1px); }
+  .hero-node-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .live-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: #56d364; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #56d364; animation: pulseDot 2s infinite; display: inline-block; }
+  .off-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: #e3b341; }
+  .off-dot { width: 8px; height: 8px; border-radius: 50%; background: #e3b341; display: inline-block; }
+  .role-pill { font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #192844; border: 1px solid #2c4a7a; color: #7ce8ff; }
+  .hero-op { font-size: 14px; font-weight: 700; color: #e6edf3; }
+  .hero-op a { color: #5ad2ff; text-decoration: none; }
+  .hero-op a:hover { text-decoration: underline; }
+  .hero-meta { font-size: 11px; color: #8b949e; display: flex; gap: 10px; flex-wrap: wrap; }
+  .hero-addr { display: flex; align-items: center; justify-content: space-between; gap: 6px; background: #080d17; border: 1px solid #1e2d45; border-radius: 8px; padding: 6px 8px; font-family: ui-monospace, monospace; font-size: 11px; color: #c9d1d9; }
+  .hero-cta-slot { background: rgba(20, 83, 45, 0.14); border: 1px dashed #22c55e; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; gap: 6px; min-height: 118px; }
+  .hero-cta-slot b { color: #86efac; font-size: 13px; }
+  .hero-cta-slot span { color: #9fb1c9; font-size: 11px; line-height: 1.4; }
 </style>
 </head>
 <body>
@@ -1275,6 +1297,30 @@ fn render_index_html() -> String {
   </div>
   <div id="searchResult" class="card" style="display:none;margin-bottom:16px;"></div>
 
+  <div class="heroes-panel" id="nodeHeroes">
+    <div class="heroes-head">
+      <div>
+        <div class="heroes-title">
+          &#128737;&#65039; Volunteer Node Heroes
+          <span class="heroes-count" id="heroOnlineBadge">1 ONLINE</span>
+        </div>
+        <div style="font-size:12px;color:#9fb1c9;margin-top:2px;">Independent operators decentralizing QuantaCore &mdash; live TCP-verified every 60s.</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener" style="font-size:12px;background:#15803d;border:1px solid #22c55e;color:#fff;text-decoration:none;padding:6px 12px;border-radius:8px;font-weight:700;">+ Submit Node (Telegram)</a>
+        <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/nodes/heroes.json" target="_blank" rel="noopener" style="font-size:12px;background:#212b3d;border:1px solid #303d55;color:#e6edf3;text-decoration:none;padding:6px 12px;border-radius:8px;font-weight:600;">GitHub PR &rarr;</a>
+      </div>
+    </div>
+    <div class="hero-grid" id="heroGrid">
+      <div class="hero-node"><span class="mono" style="color:#8b949e;">Loading node heroes...</span></div>
+    </div>
+    <div class="cmd-box" style="margin-top:0;">
+      <span style="font-size:11px;color:#86efac;font-weight:700;white-space:nowrap;">1-CMD SEED NODE:</span>
+      <code id="seedCmd">curl -fsSL https://raw.githubusercontent.com/vinodsinghmylifeview-png/quantacore/main/scripts/install-seed-node.sh | sudo bash</code>
+      <button class="copy-btn" onclick="copyVal(document.getElementById('seedCmd').textContent, this)">Copy</button>
+    </div>
+  </div>
+
   <div class="charts">
     <div class="card">
       <div class="k">Block Time History (last 60 blocks &bull; target 60s)</div>
@@ -1318,32 +1364,6 @@ fn render_index_html() -> String {
           <tbody id="richlist"><tr><td colspan="3">Loading...</td></tr></tbody>
         </table>
       </div>
-    </div>
-  </div>
-  <div class="card" style="margin-top:18px;">
-    <div class="k">Help Decentralize QuantaCore &mdash; Run a Volunteer Seed Node (1 Command)</div>
-    <div class="cmd-box">
-      <code id="seedCmd">curl -fsSL https://raw.githubusercontent.com/vinodsinghmylifeview-png/quantacore/main/scripts/install-seed-node.sh | sudo bash</code>
-      <button class="copy-btn" onclick="copyVal(document.getElementById('seedCmd').textContent, this)">Copy</button>
-    </div>
-  </div>
-
-  <div class="card" style="margin-top:14px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-      <div>
-        <div class="k" style="margin-bottom:2px;">Volunteer Node Heroes (Decentralization Hall of Fame)</div>
-        <div style="font-size:12px;color:#8b949e;">Independent operators keeping the QuantaCore network resilient &amp; decentralized.</div>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener" style="font-size:12px;background:#15803d;border:1px solid #22c55e;color:#fff;text-decoration:none;padding:6px 11px;border-radius:8px;font-weight:600;">+ Submit Node (Telegram)</a>
-        <a href="https://github.com/vinodsinghmylifeview-png/quantacore/blob/main/nodes/heroes.json" target="_blank" rel="noopener" style="font-size:12px;background:#212b3d;border:1px solid #303d55;color:#e6edf3;text-decoration:none;padding:6px 11px;border-radius:8px;font-weight:600;">GitHub PR &rarr;</a>
-      </div>
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Status</th><th>Operator</th><th>Country</th><th>Node Address (Peer)</th><th>Role</th><th>Since</th></tr></thead>
-        <tbody id="heroRows"><tr><td colspan="6">Loading node heroes...</td></tr></tbody>
-      </table>
     </div>
   </div>
 
@@ -1578,14 +1598,30 @@ async function refreshHeroes() {
   try {
     const d = await fetch('/api/node-heroes').then(r => r.json());
     const rows = d.heroes || [];
-    document.getElementById('heroRows').innerHTML = rows.length
-      ? rows.map(h => {
-          const st = h.online ? '<span class="ok">&#9679; ONLINE</span>' : '<span style="color:#e3b341;">&#9679; OFFLINE</span>';
-          const safeLink = (h.link && h.link.startsWith('https://')) ? h.link : '';
-          const op = safeLink ? `<a href="${escHtml(safeLink)}" target="_blank" rel="noopener" style="color:#5ad2ff;text-decoration:none;">${escHtml(h.handle)}</a>` : escHtml(h.handle);
-          return `<tr><td>${st}</td><td>${op}</td><td>${escHtml(h.country || '-')}</td><td class="mono">${escHtml(h.addr)} <button class="copy-btn" onclick="copyVal('${escHtml(h.addr)}', this)">Copy</button></td><td>${escHtml(h.role || 'Volunteer Seed')}</td><td>${escHtml(h.since || '-')}</td></tr>`;
-        }).join('')
-      : '<tr><td colspan="6">Be the first volunteer seed node hero!</td></tr>';
+    const online = d.online_count ?? rows.filter(h => h.online).length;
+    const badge = document.getElementById('heroOnlineBadge');
+    if (badge) badge.textContent = `${online} ONLINE`;
+    const cards = rows.map(h => {
+      const st = h.online
+        ? '<span class="live-badge"><span class="live-dot"></span>ONLINE</span>'
+        : '<span class="off-badge"><span class="off-dot"></span>OFFLINE</span>';
+      const safeLink = (h.link && h.link.startsWith('https://')) ? h.link : '';
+      const op = safeLink
+        ? `<a href="${escHtml(safeLink)}" target="_blank" rel="noopener">${escHtml(h.handle)}</a>`
+        : escHtml(h.handle);
+      return `<div class="hero-node">
+        <div class="hero-node-top">${st}<span class="role-pill">${escHtml(h.role || 'Volunteer Seed')}</span></div>
+        <div class="hero-op">${op}</div>
+        <div class="hero-meta"><span>Country: <b>${escHtml(h.country || '-')}</b></span><span>Since: ${escHtml(h.since || '-')}</span></div>
+        <div class="hero-addr"><span style="overflow:hidden;text-overflow:ellipsis;">${escHtml(h.addr)}</span><button class="copy-btn" style="margin:0;flex-shrink:0;" onclick="copyVal('${escHtml(h.addr)}', this)">Copy</button></div>
+      </div>`;
+    }).join('');
+    const cta = `<div class="hero-cta-slot">
+      <b>+ Claim Your Node Hero Spot!</b>
+      <span>Run a seed node on any Ubuntu VPS (1 vCPU / 1 GB RAM / Port 9333) using the 1-command installer below.</span>
+      <a href="https://t.me/quantacore_qcr" target="_blank" rel="noopener" style="font-size:11px;color:#5ad2ff;text-decoration:none;font-weight:700;margin-top:2px;">Submit your IP &amp; handle &rarr;</a>
+    </div>`;
+    document.getElementById('heroGrid').innerHTML = cards + cta;
   } catch {}
 }
 

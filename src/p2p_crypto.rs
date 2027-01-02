@@ -28,6 +28,8 @@ const HANDSHAKE_VERSION: u8 = 1;
 /// Hard frame size limit (32 MiB) so full post-quantum payout blocks serialized as JSON
 /// (up to ~2.5 MiB binary × ~4x JSON overhead) always transfer cleanly over P2P sync.
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Tight pre-handshake frame cap (16 KiB) so unauthenticated peers cannot trigger large allocations.
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -126,7 +128,7 @@ impl SecureChannel {
 
     /// Accepts a hybrid `X25519 + ML-KEM-768` handshake as the listening server.
     pub fn server_handshake(mut stream: TcpStream, network: Network) -> Result<Self, TransportError> {
-        let hello_bytes = read_raw_frame(&mut stream)?;
+        let hello_bytes = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_FRAME_BYTES)?;
         let hello: ClientHello = serde_json::from_slice(&hello_bytes)?;
 
         if hello.version != HANDSHAKE_VERSION {
@@ -240,14 +242,27 @@ fn write_raw_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), TransportE
 }
 
 fn read_raw_frame(stream: &mut TcpStream) -> Result<Vec<u8>, TransportError> {
+    read_raw_frame_capped(stream, MAX_FRAME_BYTES)
+}
+
+fn read_raw_frame_capped(stream: &mut TcpStream, max_bytes: usize) -> Result<Vec<u8>, TransportError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > max_bytes {
         return Err(TransportError::FrameTooLarge(len));
     }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
+    // Grow buffer incrementally so a peer claiming a huge length without sending data
+    // cannot force an immediate multi-megabyte allocation.
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        stream.read_exact(&mut chunk[..to_read])?;
+        buf.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
+    }
     Ok(buf)
 }
 

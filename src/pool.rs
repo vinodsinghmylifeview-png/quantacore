@@ -354,6 +354,14 @@ fn apply_mark_paid(
             )
         }
     };
+    let txid_clean = txid.trim();
+    if txid_clean.len() != 64 || !txid_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            400,
+            serde_json::json!({ "ok": false, "error": "txid must be a valid 64-character hex string" })
+                .to_string(),
+        );
+    }
     let owed = state.owed_quanta.get(&addr).copied().unwrap_or(0);
     if amount > owed {
         return (
@@ -579,7 +587,12 @@ fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>
 fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::io::Result<()> {
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let (method, path, req_body, forwarded_ip) = read_http(&mut stream)?;
-    let client_ip = forwarded_ip.or(peer_ip);
+    // Trust X-Forwarded-For only from a local reverse proxy (loopback, e.g. Caddy on 127.0.0.1).
+    let client_ip = if peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false) {
+        forwarded_ip.or(peer_ip)
+    } else {
+        peer_ip
+    };
     if path.is_empty() {
         return Ok(());
     }
@@ -632,6 +645,7 @@ fn handle_pool_http(mut stream: TcpStream, rt: Arc<Mutex<PoolRuntime>>) -> std::
             });
             miners.truncate(25);
             let json = serde_json::json!({
+                "version": "0.14.6",
                 "network": guard.network.name(),
                 "height": guard.chain.height(),
                 "pool_address": guard.pool_address.encode(),
@@ -1373,16 +1387,20 @@ mod tests {
         st.owed_quanta.insert(addr.to_string(), 500 * 100_000_000);
 
         // Disabled without token
-        let (code, _) = super::apply_mark_paid(&mut st, None, "secret", addr, "100", "tx1");
+        let good_tx = "a".repeat(64);
+        let (code, _) = super::apply_mark_paid(&mut st, None, "secret", addr, "100", &good_tx);
         assert_eq!(code, 403);
         // Wrong token rejected
-        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "wrong", addr, "100", "tx1");
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "wrong", addr, "100", &good_tx);
         assert_eq!(code, 403);
+        // Invalid (non-64-hex) txid rejected
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "100", addr);
+        assert_eq!(code, 400);
         // Over-payout rejected
-        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "600", "tx1");
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "600", &good_tx);
         assert_eq!(code, 400);
         // Valid partial payout deducts owed and records history
-        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "200", "abc123");
+        let (code, _) = super::apply_mark_paid(&mut st, Some("secret"), "secret", addr, "200", &good_tx);
         assert_eq!(code, 200);
         assert_eq!(st.owed_quanta[addr], 300 * 100_000_000);
         assert_eq!(st.paid_quanta[addr], 200 * 100_000_000);

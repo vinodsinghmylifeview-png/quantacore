@@ -239,11 +239,25 @@ impl NodeState {
         let trimmed = addr.trim();
         // Reject malformed, wildcard, loopback, private, link-local, and CGNAT addresses
         // to prevent peer-table pollution.
+        let Ok(sock_addr) = trimmed.parse::<std::net::SocketAddr>() else {
+            return false;
+        };
         if !is_public_peer_addr(trimmed)
             || trimmed == self.self_addr
             || self.peers.len() >= MAX_PEERS
             || self.peers.iter().any(|p| p == trimmed)
         {
+            return false;
+        }
+        // Cap peers per IP (max 2) so one host cannot fill the peer table with different ports.
+        let target_ip = sock_addr.ip();
+        let same_ip_count = self
+            .peers
+            .iter()
+            .filter_map(|p| p.parse::<std::net::SocketAddr>().ok())
+            .filter(|sa| sa.ip() == target_ip)
+            .count();
+        if same_ip_count >= 2 {
             return false;
         }
         self.peers.push(trimmed.to_string());
@@ -262,8 +276,21 @@ impl NodeState {
     }
 }
 
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_cgnat
+}
+
 /// Returns `true` only if `addr` parses as a routable public `ip:port` socket address
-/// (rejecting unspecified, loopback, RFC1918 private, link-local, multicast, and Tailscale CGNAT).
+/// (rejecting unspecified, loopback, RFC1918 private, link-local, multicast, CGNAT,
+/// IPv6 unique-local `fc00::/7`, IPv6 link-local `fe80::/10`, and private IPv4-mapped IPv6).
 pub fn is_public_peer_addr(addr: &str) -> bool {
     let Ok(sock) = addr.trim().parse::<std::net::SocketAddr>() else {
         return false;
@@ -272,18 +299,20 @@ pub fn is_public_peer_addr(addr: &str) -> bool {
         return false;
     }
     match sock.ip() {
-        IpAddr::V4(ip) => {
-            let o = ip.octets();
-            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public_ipv4(v4);
+            }
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
             !ip.is_unspecified()
                 && !ip.is_loopback()
-                && !ip.is_private()
-                && !ip.is_link_local()
                 && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !is_cgnat
+                && !is_unique_local
+                && !is_link_local
         }
-        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
     }
 }
 
@@ -799,27 +828,43 @@ pub fn handle_peer_connection(
                     spawn_gossip_block(relay_peers, network, block);
                 }
                 if !need_sync_peers.is_empty() {
-                    let shared_bg = Arc::clone(&shared);
-                    std::thread::spawn(move || {
-                        for p in need_sync_peers.into_iter().take(4) {
-                            let mut g = shared_bg.lock().expect("node state poisoned");
-                            if let Ok((n, reorged)) = sync_from_peer(&mut g.chain, &p) {
-                                if reorged {
-                                    println!(
-                                        "Fork recovery: reorged onto {p} ({n} blocks, height={})",
-                                        g.chain.height()
-                                    );
-                                    break;
-                                } else if n > 0 {
-                                    println!(
-                                        "Catch-up sync from {p} (+{n} blocks, height={})",
-                                        g.chain.height()
-                                    );
-                                    break;
+                    // Single concurrent fork sync with 10s cooldown so fork floods cannot spawn unbounded threads.
+                    static SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    static LAST_SYNC_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev_ms = LAST_SYNC_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_ms) >= 10_000
+                        && !SYNC_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        LAST_SYNC_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                        let shared_bg = Arc::clone(&shared);
+                        std::thread::spawn(move || {
+                            for p in need_sync_peers.into_iter().take(4) {
+                                let mut g = shared_bg.lock().expect("node state poisoned");
+                                if let Ok((n, reorged)) = sync_from_peer(&mut g.chain, &p) {
+                                    if reorged {
+                                        println!(
+                                            "Fork recovery: reorged onto {p} ({n} blocks, height={})",
+                                            g.chain.height()
+                                        );
+                                        break;
+                                    } else if n > 0 {
+                                        println!(
+                                            "Catch-up sync from {p} (+{n} blocks, height={})",
+                                            g.chain.height()
+                                        );
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                    });
+                            SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                        });
+                    }
                 }
                 ack
             }
@@ -1000,11 +1045,19 @@ pub fn run_node(
         });
     }
 
+    const MAX_ACTIVE_CONNS: usize = 64;
+    const MAX_CONNS_PER_IP: usize = 8;
+    let active_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                if let Ok(addr) = stream.peer_addr() {
-                    let ip = addr.ip();
+                if active_total.load(std::sync::atomic::Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+                    continue;
+                }
+                let conn_ip = stream.peer_addr().ok().map(|a| a.ip());
+                if let Some(ip) = conn_ip {
                     let mut guard = shared.lock().expect("node state poisoned");
                     if guard.defense.is_banned(ip) {
                         continue;
@@ -1013,15 +1066,35 @@ pub fn run_node(
                         eprintln!("Rate-limited connection from {ip}");
                         continue;
                     }
+                    drop(guard);
+                    let mut per_ip = active_per_ip.lock().expect("conn map poisoned");
+                    let cnt = per_ip.entry(ip).or_insert(0);
+                    if *cnt >= MAX_CONNS_PER_IP {
+                        continue;
+                    }
+                    *cnt += 1;
                 }
+                active_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let peer_label = stream
                     .peer_addr()
                     .map(|a| a.to_string())
                     .unwrap_or_else(|_| "unknown".to_string());
                 let state_clone = Arc::clone(&shared);
+                let total_clone = Arc::clone(&active_total);
+                let per_ip_clone = Arc::clone(&active_per_ip);
                 std::thread::spawn(move || {
                     if let Err(e) = handle_peer_connection(stream, network, state_clone) {
                         eprintln!("Peer {peer_label} disconnected: {e}");
+                    }
+                    total_clone.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(ip) = conn_ip {
+                        let mut per_ip = per_ip_clone.lock().expect("conn map poisoned");
+                        if let Some(c) = per_ip.get_mut(&ip) {
+                            *c = c.saturating_sub(1);
+                            if *c == 0 {
+                                per_ip.remove(&ip);
+                            }
+                        }
                     }
                 });
             }

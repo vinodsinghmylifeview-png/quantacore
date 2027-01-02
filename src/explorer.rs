@@ -51,10 +51,18 @@ pub fn run_explorer(
         let peer_owned = peer.to_string();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(3));
-            if let Ok(mut guard) = bg.lock() {
+            let pending_to_retry = if let Ok(mut guard) = bg.lock() {
                 if let Err(e) = sync_from_peer(&mut guard, &peer_owned) {
                     eprintln!("Explorer sync error from {peer_owned}: {e}");
                 }
+                let _ = guard.refresh_mempool();
+                (guard.network, guard.mempool.clone())
+            } else {
+                continue;
+            };
+            // Retry broadcasting any persisted mempool transactions that haven't reached the node yet.
+            for tx in pending_to_retry.1.iter().take(8) {
+                let _ = broadcast_tx(&[peer_owned.clone()], pending_to_retry.0, tx);
             }
         });
         println!("  Sync Peer : {peer} (live mirror mode, {network})");
@@ -369,6 +377,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
+        "version": "0.14.6",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),

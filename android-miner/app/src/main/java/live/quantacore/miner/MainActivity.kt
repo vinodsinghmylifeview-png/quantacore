@@ -95,6 +95,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var walletHeightView: TextView
     private lateinit var walletAlgoView: TextView
     private lateinit var walletHistView: TextView
+    private lateinit var walletUtxoSummary: TextView
+    private lateinit var btnConsolidateUtxos: Button
+    private lateinit var walletConsolidateMsg: TextView
 
     // Send tab views
     private lateinit var sendTo: EditText
@@ -214,6 +217,9 @@ class MainActivity : AppCompatActivity() {
         walletHeightView = findViewById(R.id.walletHeightView)
         walletAlgoView = findViewById(R.id.walletAlgoView)
         walletHistView = findViewById(R.id.walletHistView)
+        walletUtxoSummary = findViewById(R.id.walletUtxoSummary)
+        btnConsolidateUtxos = findViewById(R.id.btnConsolidateUtxos)
+        walletConsolidateMsg = findViewById(R.id.walletConsolidateMsg)
 
         sendTo = findViewById(R.id.sendTo)
         sendAmt = findViewById(R.id.sendAmt)
@@ -266,6 +272,7 @@ class MainActivity : AppCompatActivity() {
         toggleMineBtn.setOnClickListener { doToggleMining() }
 
         findViewById<Button>(R.id.btnRefreshWallet).setOnClickListener { refreshWallet() }
+        btnConsolidateUtxos.setOnClickListener { doConsolidateUtxos() }
         findViewById<Button>(R.id.btnLockWallet).setOnClickListener { doLockWallet() }
         findViewById<Button>(R.id.btnRemoveWallet).setOnClickListener { confirmRemoveWallet() }
 
@@ -477,7 +484,26 @@ class MainActivity : AppCompatActivity() {
             try {
                 val uJson = httpGet("$EXPLORER_BASE/api/utxos/$addr")
                 val u = JSONObject(uJson)
-                cachedUtxosJson = u.getJSONArray("utxos").toString()
+                val utxosArr = u.getJSONArray("utxos")
+                cachedUtxosJson = utxosArr.toString()
+                var spendCount = 0
+                var c100 = 0
+                var c2500 = 0
+                var c50k = 0
+                var cGt = 0
+                for (i in 0 until utxosArr.length()) {
+                    val obj = utxosArr.getJSONObject(i)
+                    if (!obj.optBoolean("spendable", false)) continue
+                    spendCount++
+                    val q = obj.optString("amount_qcr", "0").toDoubleOrNull() ?: 0.0
+                    when {
+                        q <= 100.0 -> c100++
+                        q <= 2500.0 -> c2500++
+                        q <= 50000.0 -> c50k++
+                        else -> cGt++
+                    }
+                }
+                val summaryText = "Spendable: $spendCount note(s)\n≤100: $c100 | 100–2.5k: $c2500 | 2.5k–50k: $c50k | >50k: $cGt"
                 val spend = u.getString("spendable_qcr")
                 val imm = u.getString("immature_qcr")
                 val h = u.getLong("height")
@@ -501,9 +527,92 @@ class MainActivity : AppCompatActivity() {
                     walletImmView.text = "Immature: $imm QCR"
                     walletHeightView.text = "Height: #$h"
                     walletHistView.text = sb.toString().trim()
+                    walletUtxoSummary.text = summaryText
+                    btnConsolidateUtxos.visibility = if (spendCount >= 2) View.VISIBLE else View.GONE
                 }
             } catch (e: Exception) {
                 runOnUiThread { walletHistView.text = "Sync error: ${e.message}" }
+            }
+        }.start()
+    }
+
+    private fun doConsolidateUtxos() {
+        if (unlockedAddress.isEmpty() || unlockedWalletJson.isEmpty()) return
+        btnConsolidateUtxos.isEnabled = false
+        walletConsolidateMsg.visibility = View.VISIBLE
+        walletConsolidateMsg.text = "Consolidating up to 200 small UTXOs..."
+        walletConsolidateMsg.setTextColor(0xFFE3B341.toInt())
+        Thread {
+            try {
+                val uJson = httpGet("$EXPLORER_BASE/api/utxos/$unlockedAddress")
+                val utxosArr = JSONObject(uJson).getJSONArray("utxos")
+                val spendable = mutableListOf<JSONObject>()
+                for (i in 0 until utxosArr.length()) {
+                    val obj = utxosArr.getJSONObject(i)
+                    if (obj.optBoolean("spendable", false)) spendable.add(obj)
+                }
+                if (spendable.size < 2) {
+                    runOnUiThread {
+                        walletConsolidateMsg.text = "Need at least 2 spendable UTXOs."
+                        walletConsolidateMsg.setTextColor(0xFFE3B341.toInt())
+                        btnConsolidateUtxos.isEnabled = true
+                    }
+                    return@Thread
+                }
+                spendable.sortBy { it.optLong("amount", 0L) }
+                val batch = spendable.take(200)
+                val feeQuanta = 1_000_000L // 0.01 QCR
+                var sumQuanta = 0L
+                val batchJson = JSONArray()
+                for (obj in batch) {
+                    sumQuanta += obj.optLong("amount", 0L)
+                    batchJson.put(obj)
+                }
+                if (sumQuanta <= feeQuanta) {
+                    runOnUiThread {
+                        walletConsolidateMsg.text = "Balance too low for 0.01 QCR consolidation fee."
+                        walletConsolidateMsg.setTextColor(0xFFF85149.toInt())
+                        btnConsolidateUtxos.isEnabled = true
+                    }
+                    return@Thread
+                }
+                val outQcr = String.format(java.util.Locale.US, "%.8f", (sumQuanta - feeQuanta) / 1e8)
+                val signed = JSONObject(
+                    NativeMiner.signTransaction(
+                        unlockedWalletJson,
+                        batchJson.toString(),
+                        unlockedAddress,
+                        outQcr,
+                        "0.01"
+                    )
+                )
+                if (!signed.optBoolean("ok", false)) {
+                    runOnUiThread {
+                        walletConsolidateMsg.text = signed.optString("error", "Consolidation sign failed")
+                        walletConsolidateMsg.setTextColor(0xFFF85149.toInt())
+                        btnConsolidateUtxos.isEnabled = true
+                    }
+                    return@Thread
+                }
+                val body = JSONObject().put("tx_hex", signed.getString("tx_hex")).toString()
+                val out = JSONObject(httpPost("$EXPLORER_BASE/api/tx/submit", body))
+                runOnUiThread {
+                    if (out.optBoolean("ok", false)) {
+                        walletConsolidateMsg.text = "Merged ${batch.size} UTXOs → $outQcr QCR!\nTxID: ${out.getString("txid")}"
+                        walletConsolidateMsg.setTextColor(0xFF56D364.toInt())
+                        refreshWallet()
+                    } else {
+                        walletConsolidateMsg.text = out.optString("error", "Broadcast failed")
+                        walletConsolidateMsg.setTextColor(0xFFF85149.toInt())
+                    }
+                    btnConsolidateUtxos.isEnabled = true
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    walletConsolidateMsg.text = "Consolidate failed: ${e.message}"
+                    walletConsolidateMsg.setTextColor(0xFFF85149.toInt())
+                    btnConsolidateUtxos.isEnabled = true
+                }
             }
         }.start()
     }

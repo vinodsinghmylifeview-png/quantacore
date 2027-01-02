@@ -421,7 +421,7 @@ fn handle_status(chain: &Blockchain) -> (u16, &'static str, String) {
         "difficulty_bits": format!("0x{:08x}", chain.tip().header.bits),
         "total_work": chain.total_work().to_string(),
         "total_issued_qcr": format_qcr(chain.total_issued),
-        "version": "0.14.8",
+        "version": "0.14.9",
         "max_supply_qcr": format_qcr(MAX_SUPPLY),
         "utxo_count": chain.utxos.len(),
         "mempool_len": chain.mempool.len(),

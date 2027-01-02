@@ -1039,6 +1039,31 @@ pub fn run_node(
         bootstrap_peer(&shared, peer);
     }
 
+    // Non-blocking background full-chain PoW/signature verification of the snapshot loaded from disk.
+    // Releases the node mutex immediately so startup, gossip, and sync are never slowed down.
+    {
+        let (v_net, v_dir, v_blocks) = {
+            let g = shared.lock().expect("node state poisoned");
+            (g.chain.network, g.chain.data_dir.clone(), g.chain.blocks.clone())
+        };
+        std::thread::spawn(move || {
+            let snapshot = Blockchain {
+                network: v_net,
+                data_dir: v_dir,
+                blocks: v_blocks,
+                utxos: HashMap::new(),
+                coinbase_txids: HashSet::new(),
+                total_issued: 0,
+                mempool: Vec::new(),
+            };
+            let n = snapshot.blocks.len();
+            match snapshot.verify_full_chain() {
+                Ok(()) => println!("Background full-chain verify OK ({n} block(s) verified)."),
+                Err(e) => eprintln!("CRITICAL: Background full-chain verify FAILED: {e}"),
+            }
+        });
+    }
+
     // Periodic background sync so nodes never stay stuck on an old fork after a rejected block.
     {
         let bg_shared = Arc::clone(&shared);

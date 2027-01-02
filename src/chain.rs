@@ -118,6 +118,7 @@ pub struct Blockchain {
     pub data_dir: PathBuf,
     pub blocks: Vec<Block>,
     pub utxos: HashMap<OutPoint, UtxoEntry>,
+    pub coinbase_txids: HashSet<Hash32>,
     pub total_issued: u64,
     pub mempool: Vec<Transaction>,
 }
@@ -132,6 +133,7 @@ impl Blockchain {
             data_dir: data_dir.to_path_buf(),
             blocks: Vec::new(),
             utxos: HashMap::new(),
+            coinbase_txids: HashSet::new(),
             total_issued: 0,
             mempool: Vec::new(),
         };
@@ -180,6 +182,7 @@ impl Blockchain {
             data_dir: data_dir.to_path_buf(),
             blocks: Vec::new(),
             utxos: HashMap::new(),
+            coinbase_txids: HashSet::new(),
             total_issued: 0,
             mempool: Vec::new(),
         };
@@ -215,6 +218,7 @@ impl Blockchain {
             data_dir: self.data_dir.clone(),
             blocks: Vec::new(),
             utxos: HashMap::new(),
+            coinbase_txids: HashSet::new(),
             total_issued: 0,
             mempool: Vec::new(),
         };
@@ -305,6 +309,7 @@ impl Blockchain {
             data_dir: self.data_dir.clone(),
             blocks: Vec::new(),
             utxos: HashMap::new(),
+            coinbase_txids: HashSet::new(),
             total_issued: 0,
             mempool: Vec::new(),
         };
@@ -622,6 +627,7 @@ impl Blockchain {
         }
         let cb = &genesis.transactions[0];
         let txid = cb.txid();
+        self.coinbase_txids.insert(txid);
         for (vout, out) in cb.outputs.iter().enumerate() {
             self.utxos.insert(
                 OutPoint {
@@ -789,7 +795,7 @@ impl Blockchain {
                 });
             }
         }
-        // BIP-30 style duplicate coinbase guard (active immediately at all heights).
+        // BIP-30 style duplicate coinbase guard in O(1) (active immediately at all heights).
         for vout in 0..coinbase.outputs.len() {
             let op = OutPoint {
                 txid: cb_txid,
@@ -799,11 +805,7 @@ impl Blockchain {
                 return Err(ChainError::DuplicateCoinbaseTxid);
             }
         }
-        if self
-            .blocks
-            .iter()
-            .any(|b| b.transactions.first().map(|t| t.txid()) == Some(cb_txid))
-        {
+        if self.coinbase_txids.contains(&cb_txid) {
             return Err(ChainError::DuplicateCoinbaseTxid);
         }
         for (vout, out) in coinbase.outputs.iter().enumerate() {
@@ -821,6 +823,7 @@ impl Blockchain {
         }
 
         self.utxos = temp_utxos;
+        self.coinbase_txids.insert(cb_txid);
         self.total_issued = new_issued;
         self.blocks.push(block);
         Ok(())
